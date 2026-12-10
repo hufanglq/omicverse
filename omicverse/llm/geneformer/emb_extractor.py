@@ -132,7 +132,11 @@ def get_embs(
             del mean_embs
         elif emb_mode == "gene":
             if summary_stat is None:
-                embs_list.append(embs_i)
+                # B: detach + move each batch to CPU immediately so the GPU never
+                # holds the full (N,S,D) 3-D stack. Under torch.no_grad() this is a
+                # cheap copy; GPU peak is now just one (batch,S,D) block instead of
+                # the entire dataset (the previous behavior OOMs at large max_ncells).
+                embs_list.append(embs_i.detach().cpu())
             elif summary_stat is not None:
                 for h in trange(len(minibatch)):
                     length_h = minibatch[h]["length"]

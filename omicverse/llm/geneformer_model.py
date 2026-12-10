@@ -1400,6 +1400,13 @@ class GeneformerModel(SCLLMBase):
             model.eval()
         else:
             model = pu.load_model("Pretrained", 0, str(self.model_path), mode="eval")
+            # A1: we only ever use hidden_states, but BertForMaskedLM computes the
+            # (B,S,25412) vocab logits every forward and that single linear layer
+            # is the biggest GPU allocation in the whole run (repeatedly OOMs at
+            # max_ncells>500). Unwrap to the underlying BertModel so forward only
+            # produces hidden_states — the MLM head is bypassed entirely.
+            model.config.output_hidden_states = True
+            model = model.bert
         layer_to_quant = pu.quant_layers(model) + (-1)
         pad_token_id = gene_token_dict.get("<pad>", 0)
 
@@ -2508,6 +2515,7 @@ class GeneformerModel(SCLLMBase):
                     output_hidden_states=True,
                     output_attentions=False
                 )
+                model.config.keys_to_ignore_at_inference = ["hidden_states"]   # to avoid OOM
                 
                 if hasattr(self, 'device'):
                     model = model.to(self.device)

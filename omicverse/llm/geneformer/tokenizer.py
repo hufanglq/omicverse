@@ -269,8 +269,17 @@ def sum_ensembl_ids(
                 processed_chunks = []
                 for dup_gene in dup_genes:
                     data_dup_gene = data_chunk[:, data_chunk.var_names == dup_gene]
+                    # Normalise `.X` to a scipy CSC matrix: fan-in subsets of dense
+                    # or backed AnnData can surface as an ``ArrayView``/numpy array,
+                    # which ``pd.DataFrame.sparse.from_spmatrix`` cannot handle.
+                    import scipy.sparse as _sp
+                    _x = data_dup_gene.X
+                    if _sp.issparse(_x):
+                        _x = _x.tocsc()
+                    else:
+                        _x = _sp.csc_matrix(_x)
                     df = pd.DataFrame.sparse.from_spmatrix(
-                        data_dup_gene.X,
+                        _x,
                         index=data_dup_gene.obs_names,
                         columns=data_dup_gene.var_names,
                     )
@@ -537,10 +546,10 @@ class TranscriptomeTokenizer:
         norm_factor_vector = np.array(
             [
                 self.gene_median_dict[i]
-                for i in adata.var["ensembl_id_collapsed"][coding_miRNA_loc]
+                for i in adata.var["ensembl_id_collapsed"].iloc[coding_miRNA_loc]
             ]
         )
-        coding_miRNA_ids = adata.var["ensembl_id_collapsed"][coding_miRNA_loc]
+        coding_miRNA_ids = adata.var["ensembl_id_collapsed"].iloc[coding_miRNA_loc]
         coding_miRNA_tokens = np.array(
             [self.gene_token_dict[i] for i in coding_miRNA_ids]
         )
