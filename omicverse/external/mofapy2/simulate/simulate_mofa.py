@@ -1,3 +1,4 @@
+import scipy as s
 import numpy as np
 import scipy.stats as stats
 import sys
@@ -6,6 +7,7 @@ import math
 import seaborn as sns
 import matplotlib.pyplot as plt
 from ..core.gp_utils import covar_to_corr
+
 
 def simulate_data(
     N=200,

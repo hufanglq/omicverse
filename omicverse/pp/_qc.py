@@ -743,11 +743,11 @@ def qc_metrics(
     if ribo_genes is not None:
         adata.var["ribo"] = adata.var_names.isin(list(ribo_genes))
     else:
-        adata.var["ribo"] = var_names.str.startswith(tuple(ribo_startswith))
+        adata.var["ribo"] = var_names.str.upper().str.startswith(tuple(ribo_startswith))
     if hb_genes is not None:
         adata.var["hb"] = adata.var_names.isin(list(hb_genes))
     else:
-        adata.var["hb"] = var_names.str.contains(hb_startswith)
+        adata.var["hb"] = var_names.str.upper().str.contains(hb_startswith)
 
     calculate_qc_metrics(
         adata, qc_vars=["mt", "ribo", "hb"], inplace=True, log1p=False,
@@ -972,6 +972,7 @@ def qc_cpu_gpu_mixed(adata:anndata.AnnData, mode='seurat',
             var_names = adata.var_names
         adata.var["mt"] = _mt_mask(var_names, mt_startswith)
         mt_genes_found = sum(adata.var["mt"])
+    mt_genes = adata.var_names[adata.var["mt"]]
     # print(f"   {Colors.CYAN}Mitochondrial genes (prefix '{mt_startswith}'): {Colors.BOLD}{mt_genes_found}{Colors.ENDC}{Colors.CYAN} found{Colors.ENDC}")
 
     if ribo_genes is not None:
@@ -984,8 +985,9 @@ def qc_cpu_gpu_mixed(adata:anndata.AnnData, mode='seurat',
             var_names = pd.Index(adata.var_names)
         else:
             var_names = adata.var_names
-        adata.var["ribo"] = var_names.str.startswith(ribo_startswith)
+        adata.var["ribo"] = var_names.str.upper().str.startswith(ribo_startswith)
         ribo_genes_found = sum(adata.var["ribo"])
+    ribo_genes = adata.var_names[adata.var["ribo"]]
     # print(f"   {Colors.CYAN}Ribosomal genes (prefix '{ribo_startswith}'): {Colors.BOLD}{ribo_genes_found}{Colors.ENDC}{Colors.CYAN} found{Colors.ENDC}")
 
     if hb_genes is not None:
@@ -997,8 +999,9 @@ def qc_cpu_gpu_mixed(adata:anndata.AnnData, mode='seurat',
             var_names = pd.Index(adata.var_names)
         else:
             var_names = adata.var_names
-        adata.var["hb"] = var_names.str.contains(hb_startswith)
+        adata.var["hb"] = var_names.str.upper().str.contains(hb_startswith)
         hb_genes_found = sum(adata.var["hb"])
+    hb_genes = adata.var_names[adata.var["hb"]]
 
     # Print gene detection table
     _print_gene_detection_table(mt_genes_found, ribo_genes_found, hb_genes_found, mt_genes, ribo_genes, hb_genes)
@@ -1387,6 +1390,7 @@ def qc_cpu(
             var_names = adata.var_names
         adata.var["mt"] = _mt_mask(var_names, mt_startswith)
         mt_genes_found = sum(adata.var["mt"])
+    mt_genes = adata.var_names[adata.var["mt"]]
     # print(f"   {Colors.CYAN}Mitochondrial genes (prefix '{mt_startswith}'): {Colors.BOLD}{mt_genes_found}{Colors.ENDC}{Colors.CYAN} found{Colors.ENDC}")
 
     if ribo_genes is not None:
@@ -1399,8 +1403,9 @@ def qc_cpu(
             var_names = pd.Index(adata.var_names)
         else:
             var_names = adata.var_names
-        adata.var["ribo"] = var_names.str.startswith(ribo_startswith)
+        adata.var["ribo"] = var_names.str.upper().str.startswith(ribo_startswith)
         ribo_genes_found = sum(adata.var["ribo"])
+    ribo_genes = adata.var_names[adata.var["ribo"]]
     # print(f"   {Colors.CYAN}Ribosomal genes (prefix '{ribo_startswith}'): {Colors.BOLD}{ribo_genes_found}/{len(ribo_genes)}{Colors.ENDC}{Colors.CYAN} found{Colors.ENDC}")
 
     if hb_genes is not None:
@@ -1412,9 +1417,9 @@ def qc_cpu(
             var_names = pd.Index(adata.var_names)
         else:
             var_names = adata.var_names
-        adata.var["hb"] = var_names.str.contains(hb_startswith)
+        adata.var["hb"] = var_names.str.upper().str.contains(hb_startswith)
         hb_genes_found = sum(adata.var["hb"])
-
+    hb_genes = adata.var_names[adata.var["hb"]]
     # Print gene detection table
     _print_gene_detection_table(mt_genes_found, ribo_genes_found, hb_genes_found, mt_genes, ribo_genes, hb_genes)
     is_oom = _is_oom(adata)
@@ -1841,10 +1846,13 @@ def qc_gpu(adata, mode='seurat',
             # C. elegans: multiple prefixes, flag manually
             adata.var["mt"] = _mt_mask(adata.var_names, mt_startswith)
         elif dask_X:
-            adata.var["mt"] = adata.var_names.str.startswith(mt_startswith)
+            adata.var["mt"] = adata.var_names.str.upper().str.startswith(mt_startswith)
         else:
-            rsc.pp.flag_gene_family(adata, gene_family_name="mt", gene_family_prefix=mt_startswith)
+            mt_startswith = ( (mt_startswith,) if isinstance(mt_startswith, str) else mt_startswith )
+            mt_prefixes = tuple({v for p in mt_startswith for v in (p.upper(), p.lower(), p.capitalize())})
+            rsc.pp.flag_gene_family(adata, gene_family_name="mt", gene_family_prefix=mt_prefixes)
         mt_genes_found = sum(adata.var["mt"])
+    mt_genes = adata.var_names[adata.var["mt"]]
     # print(f"   {Colors.CYAN}Mitochondrial genes (prefix '{mt_startswith}'): {Colors.BOLD}{mt_genes_found}{Colors.ENDC}{Colors.CYAN} found{Colors.ENDC}")
 
     if ribo_genes is not None:
@@ -1855,14 +1863,17 @@ def qc_gpu(adata, mode='seurat',
     else:
         # For tuple of prefixes, we need to flag each prefix separately
         adata.var["ribo"] = False
-        for prefix in ribo_startswith:
-            if dask_X:
-                adata.var["ribo_temp"] = adata.var_names.str.startswith(prefix)
-            else:
-                rsc.pp.flag_gene_family(adata, gene_family_name="ribo_temp", gene_family_prefix=prefix)
-            adata.var["ribo"] = adata.var["ribo"] | adata.var["ribo_temp"]
+        # for prefix in ribo_startswith:
+        if dask_X:
+            adata.var["ribo_temp"] = adata.var_names.str.upper().str.startswith(ribo_startswith)
+        else:
+            ribo_startswith = ( (ribo_startswith,) if isinstance(ribo_startswith, str) else ribo_startswith )
+            ribo_prefixes = tuple({v for p in ribo_startswith for v in (p.upper(), p.lower(), p.capitalize())})
+            rsc.pp.flag_gene_family(adata, gene_family_name="ribo_temp", gene_family_prefix=ribo_prefixes)
+        adata.var["ribo"] = adata.var["ribo"] | adata.var["ribo_temp"]
         adata.var.drop(columns=["ribo_temp"], inplace=True, errors='ignore')
         ribo_genes_found = sum(adata.var["ribo"])
+    ribo_genes = adata.var_names[adata.var["ribo"]]
     # print(f"   {Colors.CYAN}Ribosomal genes (prefix '{ribo_startswith}'): {Colors.BOLD}{ribo_genes_found}{Colors.ENDC}{Colors.CYAN} found{Colors.ENDC}")
 
     if hb_genes is not None:
@@ -1875,9 +1886,9 @@ def qc_gpu(adata, mode='seurat',
             var_names = pd.Index(adata.var_names)
         else:
             var_names = adata.var_names
-        adata.var["hb"] = var_names.str.contains(hb_startswith)
+        adata.var["hb"] = var_names.str.upper().str.contains(hb_startswith)
         hb_genes_found = sum(adata.var["hb"])
-
+    hb_genes = adata.var_names[adata.var["hb"]]
     # Print gene detection table
     _print_gene_detection_table(mt_genes_found, ribo_genes_found, hb_genes_found, mt_genes, ribo_genes, hb_genes)
 

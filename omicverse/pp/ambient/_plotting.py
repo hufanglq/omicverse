@@ -93,7 +93,7 @@ def plot_contamination(
         labels = adata.obs[groupby].astype(str)
         groups = sorted(labels.unique())
         data = [rho[labels.to_numpy() == g] for g in groups]
-        bp = ax.boxplot(data, labels=groups, patch_artist=True,
+        bp = ax.boxplot(data, tick_labels=groups, patch_artist=True,
                         showfliers=False)
         for patch in bp["boxes"]:
             patch.set_facecolor(color)

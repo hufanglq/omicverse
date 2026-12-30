@@ -1,13 +1,16 @@
 from __future__ import division
+import numpy.ma as ma
 import numpy as np
+import scipy as s
 import scipy.special as special
 
-from ..utils import *
-from .. import gpu_utils
+from ...core.utils import *
+from ...core import gpu_utils
 
 # Import manually defined functions
 from .variational_nodes import Gamma_Unobserved_Variational_Node
-from ..distributions import *
+
+from ...core.distributions import *
 
 
 class TauD_Node(Gamma_Unobserved_Variational_Node):

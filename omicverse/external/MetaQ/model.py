@@ -2,6 +2,7 @@ import torch
 import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
+from einops import rearrange
 
 
 class Quantizer(nn.Module):
@@ -39,7 +40,7 @@ class Quantizer(nn.Module):
         # cosine similarity
         normed_e = F.normalize(e, dim=1).detach()
         normed_c = F.normalize(self.entry.weight, dim=1)
-        sim = torch.einsum("bd,dn->bn", normed_e, normed_c.t())
+        sim = torch.einsum("bd,dn->bn", normed_e, rearrange(normed_c, "n d -> d n"))
 
         # entry assignment
         assignment_indices = torch.argmax(sim, dim=1)

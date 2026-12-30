@@ -108,7 +108,7 @@ from ._odds_ratio import odds_ratio, plot_odds_ratio_heatmap
 from ._shannon_diversity import shannon_diversity, compare_shannon_diversity, plot_shannon_diversity
 from ._resolution import optimal_resolution, plot_resolution_optimization, resolution_stability_analysis
 from ._paga import cal_paga,plot_paga,PAGA_tree
-from ._cluster import cluster,LDA_topic,filtered,refine_label
+from ._cluster import cluster,LDA_topic,filtered,refine_label,mclust_py
 from ._venn import venny4py
 from ._lsi import Array, lsi, tfidf
 from ._neighboors import neighbors,calc_kBET,calc_kSIM
@@ -319,6 +319,7 @@ __all__ = [
     "LDA_topic",
     "filtered",
     "refine_label",
+    "mclust_py",
     # @ _venn
     "venny4py",
     # @ _lsi

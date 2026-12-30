@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from anndata import AnnData
-from matplotlib import cm
+from matplotlib import colormaps
 from matplotlib.colors import Normalize, TwoSlopeNorm, to_hex
 from matplotlib.text import Text
 from pandas.api.types import CategoricalDtype, is_numeric_dtype
@@ -709,7 +709,7 @@ def _annotate_heatmap_values(
         resolved_vmin -= eps
         resolved_vmax += eps
 
-    cmap_obj = cm.get_cmap(cmap) if isinstance(cmap, str) else cmap
+    cmap_obj = colormaps[cmap] if isinstance(cmap, str) else cmap
     if resolved_vmin < 0 < resolved_vmax:
         norm = TwoSlopeNorm(vmin=resolved_vmin, vcenter=0.0, vmax=resolved_vmax)
     else:
@@ -1269,7 +1269,7 @@ def _continuous_colors(values, cmap_name="cividis"):
         normed = np.zeros(len(values))
     else:
         normed = (values - vmin) / (vmax - vmin)
-    cmap = cm.get_cmap(cmap_name)
+    cmap = colormaps(cmap_name)
     return [to_hex(cmap(float(v))) for v in normed]
 
 

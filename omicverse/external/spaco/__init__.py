@@ -1,4 +1,5 @@
-__version__ = "0.2.0"
+# vendored: upstream 0.2.2 sdist still declares 0.2.0 here; pin the release we ship
+__version__ = "0.2.2"
 
 try:
     from .colorization import colorize, colorize_mutiple_runs, colorize_mutiple_slices

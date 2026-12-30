@@ -1102,13 +1102,13 @@ def plot_roc(y_prob, y_test, clf, plot='both', save=None, title='',
     
     good_aucs = np.asarray(rc_aucs)
     good_aucs = good_aucs[~np.isnan(good_aucs)]
-    min_auc_rc = np.min(good_aucs)
-    max_auc_rc = np.max(good_aucs)
+    min_auc_rc = np.min(good_aucs) if good_aucs.size else np.nan
+    max_auc_rc = np.max(good_aucs) if good_aucs.size else np.nan
     
     good_aucs = np.asarray(rp_aucs)
     good_aucs = good_aucs[~np.isnan(good_aucs)]
-    min_auc_rp = np.min(good_aucs)
-    max_auc_rp = np.max(good_aucs)
+    min_auc_rp = np.min(good_aucs) if good_aucs.size else np.nan
+    max_auc_rp = np.max(good_aucs) if good_aucs.size else np.nan
     
     if plot in ['both','roc','prc']:
         if colors is None:

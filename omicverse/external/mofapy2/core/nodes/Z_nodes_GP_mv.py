@@ -1,6 +1,6 @@
 from __future__ import division
-from .. import gpu_utils
-from ..distributions import *
+from ...core import gpu_utils
+from ...core.distributions import *
 import scipy as s
 import numpy as np
 

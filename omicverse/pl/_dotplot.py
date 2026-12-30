@@ -854,7 +854,8 @@ def rank_genes_groups_dotplot(
         preserve_dict_order=True,
         **kwds,
     )
-    if return_fig or not show:
+    # return_fig only: returning the Figure while `show` is None makes Jupyter render it twice
+    if return_fig:
         return _pl
     return None
 

@@ -135,7 +135,17 @@ class Velo:
         """
         if backend == 'dynamo':
             import dynamo as dyn 
+            # dynamo wants X_* layers, and its layers='all' is broken in 1.5.x
+            dyn_layers = []
+            for src, dst in (('spliced', 'X_spliced'), ('unspliced', 'X_unspliced')):
+                if src in self.adata.layers:
+                    if dst not in self.adata.layers:
+                        self.adata.layers[dst] = self.adata.layers[src].copy()
+                    dyn_layers.append(dst)
+            if dyn_layers and 'layers' not in kwargs:
+                kwargs['layers'] = dyn_layers
             dyn.tl.moments(self.adata,n_pca_components=n_pcs,n_neighbors=n_neighbors,**kwargs)
+            print(self.adata)
             self.adata.layers['Ms'] = self.adata.layers['M_s']
             self.adata.layers['Mu'] = self.adata.layers['M_u']
         elif backend == 'scvelo':

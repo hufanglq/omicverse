@@ -1,250 +1,243 @@
-from typing import List, Tuple, Optional
+from __future__ import annotations
+from typing import Tuple, Optional, Sequence, Literal
 import numpy as np
 import scanpy as sc
-
+from anndata import AnnData
+import squidpy as sq
 import pandas as pd
+from ..preprocessing import FlowSigConfig
 
-def subset_for_flow_type(adata: sc.AnnData,
-                         var_type: str = 'all',
-                         flowsig_expr_key: str = 'X_flow',
-                         flowsig_network_key: str = 'flowsig_network'):
+def _make_flow_adata(
+    adata: AnnData,
+    config: FlowSigConfig,
+    var_mask: np.ndarray | None = None,
+) -> AnnData:
+
+    flowsig_expr_key = config.flowsig_expr_key
+    flowsig_network_key = config.flowsig_network_key
+
+    if flowsig_expr_key not in adata.obsm:
+        raise ValueError(f"Could not find {flowsig_expr_key} in adata.obsm")
     
-    var_types = ['all', 'inflow', 'module', 'outflow']
+    if flowsig_network_key not in adata.uns:
+        raise ValueError(f"Could not find {flowsig_network_key} in adata.uns")
 
-    if var_type not in var_types:
-        ValueError("Need to specify var_type as one of the following: %s"  % var_types)
+    X = adata.obsm[flowsig_expr_key]
 
-    X_flow = adata.obsm[flowsig_expr_key]
-    adata_subset = sc.AnnData(X=X_flow)
-    adata_subset.obs = adata.obs
-    adata_subset.var = adata.uns[flowsig_network_key]['flow_var_info']
+    adata_flow = AnnData(X=X, obs=adata.obs.copy())
+    adata_flow.var = adata.uns[flowsig_network_key]["flow_var_info"].copy()
 
-    if var_type != 'all':
-
-        adata_subset = adata_subset[:, adata_subset.var['Type'] == var_type]
-
-    return adata_subset
-
-
-def filter_flow_vars(adata: sc.AnnData,
-                    vars_subset: List[str],
-                    flowsig_expr_key: str = 'X_flow',
-                    flowsig_network_key: str = 'flowsig_network'):
-    
-    X_flow_orig = adata.obsm[flowsig_expr_key]
-    flow_var_info_orig = adata.uns[flowsig_network_key]['flow_var_info']
-    flowsig_vars_orig = flow_var_info_orig.index.tolist()
-    
-    # We define the list in this weird way to preserve all the var types etc
-    subset_indices = [flowsig_vars_orig.index(flow_var) for flow_var in vars_subset]
-
-    X_flow = X_flow_orig[:, subset_indices]
-
-    # Subset the flowsig network info as well
-    flow_var_info = flow_var_info_orig[flow_var_info_orig.index.isin(vars_subset)]
-
-    # Store the new FlowSig variable information
-    flowsig_info = {'flow_var_info': flow_var_info}
-
-    adata.obsm[flowsig_expr_key + '_orig'] = X_flow_orig
-    adata.obsm[flowsig_expr_key] = X_flow
-    adata.uns[flowsig_network_key + '_orig'] = flow_var_info_orig
-    adata.uns[flowsig_network_key] = flowsig_info
-
-
-def determine_differentially_flowing_vars(adata: sc.AnnData,
-                                        condition_key: str,
-                                        control_key: str,
-                                        flowsig_expr_key: str = 'X_flow',
-                                        flowsig_network_key: str = 'flowsig_network',
-                                        qval_threshold: float = 0.05,
-                                        logfc_threshold: float = 0.5):
-    
-    # Construct AnnData for flow expression
-    perturbed_conditions = [cond for cond in adata.obs[condition_key].unique().tolist() if cond != control_key]
-    flow_var_info = adata.uns[flowsig_network_key]['flow_var_info']
-
-    # Construct inflow and outflow adata objects
-    adata_inflow = subset_for_flow_type(adata,
-                                        var_type = 'inflow',
-                                        flowsig_expr_key = flowsig_expr_key,
-                                        flowsig_network_key = flowsig_network_key)
-
-    
-    adata_outflow = subset_for_flow_type(adata,
-                                        var_type = 'outflow',
-                                        flowsig_expr_key = flowsig_expr_key,
-                                        flowsig_network_key = flowsig_network_key)
-
-    # Calculate differentially inflowing vars
-    adata_inflow.uns['log1p'] = {'base': None} # Just in case
-    sc.tl.rank_genes_groups(adata_inflow, key_added=condition_key, groupby=condition_key, method='wilcoxon')
-
-    # Determine the differentially flowing vars
-    diff_inflow_vars = []
-
-    lowqval_des_inflow = {}
-    for cond in perturbed_conditions:
-
-        # Get the DEs with respect to this contrast
-        result = sc.get.rank_genes_groups_df(adata_inflow, group=cond, key=condition_key).copy()
-        result["-logQ"] = -np.log(result["pvals"].astype("float"))
-        lowqval_de = result.loc[(np.abs(result["logfoldchanges"]) > logfc_threshold)&(result["pvals_adj"] < qval_threshold)]
-
-        lowqval_des_inflow[cond] = lowqval_de['names'].tolist()
+    if var_mask is not None:
+        adata_flow = adata_flow[:, var_mask]
         
-    diff_inflow_vars = list(set.union(*map(set, [lowqval_des_inflow[cond] for cond in lowqval_des_inflow])))
-    
-    # Calculate differentially inflowing vars
-    adata_outflow.uns['log1p'] = {'base':None} # Just in case
-    sc.tl.rank_genes_groups(adata_outflow, key_added=condition_key, groupby=condition_key, method='wilcoxon')
+    return adata_flow
 
-    # Determine the differentially flowing vars
-    diff_outflow_vars = []
+def _log_fold_cohens(adata: AnnData,
+                     condition_key: str,
+                     group1: str,
+                     group2: str) -> pd.DataFrame:
+    """Calculate a standardised log-fold change somewhat equivalent to Cohen's d between group1 and group2.
+    This is adapted from the scoreMarkers function in scran (see here: https://rdrr.io/github/MarioniLab/scran/man/scoreMarkers.html).
+    """
 
-    lowqval_des_outflow = {}
-    for cond in perturbed_conditions:
+    # Calculate the mean and standard deviation for each group
+    expr_group1 = adata[adata.obs[condition_key] == group1].X
+    expr_group2 = adata[adata.obs[condition_key] == group2].X
+    mean1 = expr_group1.mean(axis=0)
+    mean2 = expr_group2.mean(axis=0)
+    std1 = expr_group1.std(axis=0)
+    std2 = expr_group2.std(axis=0)
 
-        # Get the DEs with respect to this contrast
-        result = sc.get.rank_genes_groups_df(adata_outflow, group=cond, key=condition_key).copy()
-        result["-logQ"] = -np.log(result["pvals"].astype("float"))
-        lowqval_de = result.loc[(np.abs(result["logfoldchanges"]) > logfc_threshold)&(abs(result["pvals_adj"]) < qval_threshold)]
+    log_means_diff = mean1 - mean2
+    lfc_cohen = log_means_diff / ( 0.5 * (std1**2.0 + std2**2.0) )** 0.5
+    lfc_cohens_results = pd.DataFrame(data=lfc_cohen, index=adata.var_names, columns=['logfoldchanges_cohen'])
 
-        lowqval_des_outflow[cond] = lowqval_de['names'].tolist()
-        
-    diff_outflow_vars = list(set.union(*map(set, [lowqval_des_outflow[cond] for cond in lowqval_des_outflow])))
+    return lfc_cohens_results
 
-    # We don't change GEM vars because from experience, they typically incorporate condition-specific changes as is
-    gem_vars = flow_var_info[flow_var_info['Type'] == 'module'].index.tolist()
-    vars_to_subset = diff_inflow_vars + diff_outflow_vars + gem_vars
+def _select_vars_union(
+    logfoldchanges_per_group: dict[str, pd.DataFrame],
+    logfc_threshold: float,
+    qval_threshold: float = None,
+    construction: Literal['v1', 'v2'] = 'v1'
+) -> list[str]:
+    """Return union of gene names passing both thresholds in any group."""
+    selected: set[str] = set()
 
-    filter_flow_vars(adata,
-                    vars_to_subset,
-                    flowsig_expr_key,
-                    flowsig_network_key)
-    
-def determine_spatially_flowing_vars(adata: sc.AnnData,
-                                    flowsig_expr_key: str = 'X_flow',
-                                    flowsig_network_key: str = 'flowsig_network',
-                                    moran_threshold: float = 0.1,
-                                    coord_type: str = 'grid',
-                                    n_neighbours: int = 6,
-                                    library_key: str = None,
-                                    n_perms: int = None,
-                                    n_jobs: int = None):
-    try:
-        __import__("pkg_resources")
-    except ModuleNotFoundError:
-        import importlib.resources
-        import sys
-        import types
-        from importlib.metadata import PackageNotFoundError, distribution
+    if construction == 'v1':
+        for df in logfoldchanges_per_group.values():
+            keep = (np.abs(df["logfoldchanges"]) > logfc_threshold) & (df["pvals_adj"] < qval_threshold)
 
-        module = types.ModuleType("pkg_resources")
-        module.DistributionNotFound = PackageNotFoundError
+            selected |= set(df.loc[keep, "names"]) # this is equivalent to selected = selected | set(df.loc[keep, "names"])
 
-        def get_distribution(name: str):
-            dist = distribution(name)
-            return types.SimpleNamespace(version=dist.version, project_name=dist.metadata["Name"])
-
-        def resource_filename(package_or_requirement: str, resource_name: str) -> str:
-            return str(importlib.resources.files(package_or_requirement).joinpath(resource_name))
-
-        def declare_namespace(_package_name: str) -> None:
-            return None
-
-        def require(*_requirements):
-            return []
-
-        def iter_entry_points(*_args, **_kwargs):
-            return iter(())
-
-        module.get_distribution = get_distribution
-        module.resource_filename = resource_filename
-        module.declare_namespace = declare_namespace
-        module.require = require
-        module.working_set = []
-        module.iter_entry_points = iter_entry_points
-        sys.modules["pkg_resources"] = module
-
-    import squidpy as sq
-    # Get the flow info
-    flow_var_info = adata.uns[flowsig_network_key]['flow_var_info']
-    
-    # Construct inflow and outflow adata objects
-    adata_inflow = subset_for_flow_type(adata,
-                                        var_type = 'inflow',
-                                        flowsig_expr_key = flowsig_expr_key,
-                                        flowsig_network_key = flowsig_network_key)
-
-    adata_outflow = subset_for_flow_type(adata,
-                                        var_type = 'outflow',
-                                        flowsig_expr_key = flowsig_expr_key,
-                                        flowsig_network_key = flowsig_network_key)
-    
-    if 'spatial' not in adata.obsm:
-        ValueError("Need to specify spatial coordinates in adata.obsm['spatial'].")
     else:
-        adata_outflow.obsm['spatial'] = adata.obsm['spatial']
-        adata_inflow.obsm['spatial'] = adata.obsm['spatial']
+        for df in logfoldchanges_per_group.values():
+            keep = (np.abs(df["logfoldchanges_cohen"]) > logfc_threshold)
 
-        # Can't have spatial connectivities without spatial coordinates, lol
-        if 'spatial_connectivities' not in adata.obsp:
+            selected |= set(df.index[keep])
 
-            coord_types = ['grid', 'generic']
+    return list(selected)
+
+def subset_for_flow_type(
+    adata: AnnData,
+    var_type: str = "all",
+    config: FlowSigConfig = FlowSigConfig(),
+) -> AnnData:
+
+    flowsig_network_key = config.flowsig_network_key
+
+    if flowsig_network_key not in adata.uns:
+        raise ValueError(f"Could not find {flowsig_network_key} in adata.uns")
+    
+    if var_type not in {"all", "inflow", "module", "outflow"}:
+        raise ValueError("var_type must be 'all', 'inflow', 'module', or 'outflow'.")
+
+    info = adata.uns[config.flowsig_network_key]["flow_var_info"]
+    mask = None if var_type == "all" else (info["Type"].to_numpy() == var_type)
+    return _make_flow_adata(adata, config, mask)
+
+def filter_flow_vars(
+    adata: AnnData,
+    vars_subset: Sequence[str],
+    config: FlowSigConfig = FlowSigConfig(),
+) -> None:
+    
+    flowsig_network_key = config.flowsig_network_key
+    flowsig_expr_key = config.flowsig_expr_key
+
+    if flowsig_network_key not in adata.uns:
+        raise ValueError(f"Could not find {flowsig_network_key} in adata.uns")
+    if flowsig_expr_key not in adata.obsm:  
+        raise ValueError(f"Could not find {flowsig_expr_key} in adata.obsm")
+    
+    full_info = adata.uns[config.flowsig_network_key]["flow_var_info"]
+    mask = full_info.index.isin(vars_subset)
+
+    # no change → return early
+    if mask.all():
+        return
+
+    # backup originals once
+    adata.obsm.setdefault(f"{config.flowsig_expr_key}_orig", adata.obsm[config.flowsig_expr_key])
+    adata.uns.setdefault(f"{config.flowsig_network_key}_orig", {"flow_var_info": full_info})
+
+    adata.obsm[flowsig_expr_key] = adata.obsm[config.flowsig_expr_key][:, mask]
+    adata.uns[flowsig_network_key] = {"flow_var_info": full_info.loc[mask]}
+
+def determine_differentially_flowing_vars(
+    adata: AnnData,
+    condition_key: str,
+    control: str,
+    *,
+    config: FlowSigConfig = FlowSigConfig(),
+    logfc_threshold: float = None,
+    qval_threshold: float = None,
+    construction: Literal['v1', 'v2'] = 'v1'
+) -> None:
+    
+    flowsig_expr_key = config.flowsig_expr_key
+    if flowsig_expr_key not in adata.obsm:
+        raise ValueError(f"Could not find {flowsig_expr_key} in adata.obsm")
+
+    flowsig_network_key = config.flowsig_network_key
+    if flowsig_network_key not in adata.uns:
+        raise ValueError(f"Could not find {flowsig_network_key} in adata.uns")
+
+    pert_conds = [cond for cond in adata.obs[condition_key].unique() if cond != control]
+    info = adata.uns[config.flowsig_network_key]["flow_var_info"]
+
+    inflow_mask = info["Type"].eq("inflow").to_numpy()
+    outflow_mask = info["Type"].eq("outflow").to_numpy()
+
+    ad_in  = _make_flow_adata(adata, config, inflow_mask)
+    ad_out = _make_flow_adata(adata, config, outflow_mask)
+
+    vars_keep = None
+
+    def _collect(ad, construction) -> list[str]:
             
-            if coord_type not in coord_types:
-                ValueError("Please specify coord_type to be one of %s" % coord_types)
-
-            sq.gr.spatial_neighbors(adata_outflow, coord_type=coord_type, n_neighs=n_neighbours, library_key=library_key)
-            sq.gr.spatial_neighbors(adata_inflow, coord_type=coord_type, n_neighs=n_neighbours, library_key=library_key)
-
-            sq.gr.spatial_autocorr(adata_outflow, genes=adata_outflow.var_names.tolist(), n_perms=n_perms, n_jobs=n_jobs)
-            sq.gr.spatial_autocorr(adata_inflow, genes=adata_inflow.var_names.tolist(), n_perms=n_perms, n_jobs=n_jobs)
-
-            # Filter genes based on moran_threshold
-            svg_outflows = adata_outflow.uns['moranI'][adata_outflow.uns['moranI']['I'] > moran_threshold].index.tolist()
-            svg_inflows = adata_inflow.uns['moranI'][adata_inflow.uns['moranI']['I'] > moran_threshold].index.tolist()
-            gem_vars = flow_var_info[flow_var_info['Type'] == 'module'].index.tolist()
-
-            spatially_flowing_vars = svg_outflows + svg_inflows + gem_vars
-
-            # Re-adjust the flow variables
-            filter_flow_vars(adata,
-                             spatially_flowing_vars,
-                             flowsig_expr_key,
-                             flowsig_network_key)
-
-def determine_informative_variables(adata: sc.AnnData,  
-                                    flowsig_expr_key: str = 'X_flow',
-                                    flowsig_network_key: str = 'flowsig_network',
-                                    spatial: bool = False,
-                                    condition_key: str = None,
-                                    control_key: str = None,
-                                    moran_threshold: float = 0.1,
-                                    qval_threshold: float = 0.05,
-                                    logfc_threshold: float = 0.5,
-                                    coord_type: str = 'grid',
-                                    n_neighbours: int = 6,
-                                    library_key: str = None):
-    
-
-    if spatial: # We calculate the spatial autocorrelation (using Moran's I) and cut off genes below a defined threshold
-
-        determine_spatially_flowing_vars(adata,
-                                         flowsig_expr_key=flowsig_expr_key,
-                                         flowsig_network_key=flowsig_network_key,
-                                         moran_threshold=moran_threshold,
-                                         coord_type=coord_type,
-                                         n_neighbours=n_neighbours,
-                                         library_key=library_key)
+        pert_cond = {}
+        if construction == 'v1':
+            pert_cond = {cond: sc.get.rank_genes_groups_df(ad, group=cond) for cond in pert_conds}
         
-    else:
+        else: # Just select based on logfc_thr for logfoldchanges_cohen
+            pert_cond = {cond: _log_fold_cohens(ad, condition_key=condition_key, group1=cond, group2=control) for cond in pert_conds}
 
-        determine_differentially_flowing_vars(adata,
-                                              condition_key=condition_key,
-                                              control_key=control_key,
-                                              flowsig_expr_key=flowsig_expr_key,
-                                              flowsig_network_key=flowsig_network_key,
-                                              qval_threshold=qval_threshold,
-                                              logfc_threshold=logfc_threshold)
+        return _select_vars_union(pert_cond, logfc_threshold, qval_threshold, construction)
+
+    if construction == 'v1':
+
+        for ad in (ad_in, ad_out):
+            ad.uns["log1p"] = {"base": None}  # prevent scanpy warning
+            sc.tl.rank_genes_groups(ad, groupby=condition_key, method="wilcoxon")
+
+    vars_keep = _collect(ad_in, construction) + _collect(ad_out, construction) + info[info["Type"] == "module"].index.tolist()
+
+
+    filter_flow_vars(adata, vars_keep, config)
+
+def determine_spatially_flowing_vars(
+    adata: AnnData,
+    *,
+    config: FlowSigConfig = FlowSigConfig(),
+    n_perms: int | None = None,
+    n_jobs: int | None = None,
+    library_key: str | None = None,
+    moran_threshold: float = 0.1,
+    coord_type: str | None = None,
+    n_neighs: int | None = None,
+    n_rings: int | None = None,
+    backend: str = 'loky'
+    ) -> None:
+    
+    if "spatial" not in adata.obsm:
+        raise ValueError("adata.obsm['spatial'] not found.")
+
+    flowsig_network_key = config.flowsig_network_key
+    if flowsig_network_key not in adata.uns:
+        raise ValueError(f"Could not find {flowsig_network_key} in adata.uns")
+    
+    info = adata.uns[flowsig_network_key]["flow_var_info"]
+    masks = {var_type: info["Type"].eq(var_type).to_numpy() for var_type in ("inflow", "outflow")}
+
+    adatas = {
+        var_type: _make_flow_adata(adata, config, mask) for var_type, mask in masks.items()
+    }
+    for ad in adatas.values():
+        ad.obsm["spatial"] = adata.obsm["spatial"]
+
+    # build neighbours only once per coord_type/param set
+    for ad in adatas.values():
+        if "spatial_connectivities" not in ad.obsp:
+            sq.gr.spatial_neighbors(ad, coord_type=coord_type, n_neighs=n_neighs, n_rings=n_rings, library_key=library_key)
+        sq.gr.spatial_autocorr(ad, genes=ad.var_names, n_perms=n_perms, n_jobs=n_jobs, backend=backend, show_progress_bar=False)
+
+    spatially_varying_vars = []
+    for var_type, ad in adatas.items():
+        spatially_varying_vars.extend(ad.uns["moranI"].query("I > @moran_threshold").index)
+
+    vars_keep = spatially_varying_vars + info[info["Type"] == "module"].index.tolist()
+    filter_flow_vars(adata, vars_keep, config)
+
+def determine_informative_variables(
+    adata: AnnData,
+    *,
+    config: FlowSigConfig = FlowSigConfig(),
+    spatial: bool = False,
+    condition_key: str | None = None,
+    control: str | None = None,
+    **kwargs,
+) -> None:
+    
+    """Wrapper that chooses spatial vs. differential selection."""
+    if spatial:
+        determine_spatially_flowing_vars(adata, config=config, **kwargs)
+    else:
+        if condition_key is None or control is None:
+            raise ValueError("condition_key and control must be provided for differential selection.")
+        determine_differentially_flowing_vars(
+            adata,
+            condition_key,
+            control,
+            config=config,
+            **kwargs,
+        )

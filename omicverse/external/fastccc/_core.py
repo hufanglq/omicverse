@@ -1,9 +1,10 @@
 """FastCCC pipeline: permutation-free CCC p-values (``fastccc.core`` port).
 
 Mirrors ``statistical_analysis_method`` and
-``Cauchy_combination_of_statistical_analysis_methods`` of FastCCC 1.0.1
+``Cauchy_combination_of_statistical_analysis_methods`` of FastCCC 1.1.0
 (MIT, Hou, Ma & Zhou, Nat Commun 2025), working on an in-memory matrix and
-without scanpy or result files.
+without scanpy or result files. ``small_p_method="legacy"`` together with
+``quantile_method="grid"`` restores the FastCCC 1.0.1 numbers.
 
 Stages (per scoring branch):
 
@@ -188,13 +189,15 @@ def _mean_null(counts, labels) -> pd.DataFrame:
     return pd.DataFrame(out).loc[sorted(sizes)]
 
 
-def _quantile_null(counts, labels, quantile) -> pd.DataFrame:
+def _quantile_null(counts, labels, quantile, method: str = "closed") -> pd.DataFrame:
     sizes = Counter(labels)
     out = {}
     for gene in counts.columns:
         base = D.distribution_from_samples(counts[gene].values)
-        sections = D.quantile_sections(base)
-        out[gene] = {ct: D.Distribution("other", pmf_array=D.quantile_pmf_for_n_iid(base, n, quantile, sections),
+        sections = D.quantile_sections(base) if method == "grid" else None
+        out[gene] = {ct: D.Distribution("other",
+                                        pmf_array=D.quantile_pmf_for_n_iid(base, n, quantile, sections,
+                                                                           method=method),
                                         is_align=True) for ct, n in sizes.items()}
     return pd.DataFrame(out).loc[sorted(sizes)]
 
@@ -276,26 +279,57 @@ def _tsv_roundtrip(frame: pd.DataFrame) -> pd.DataFrame:
     return pd.read_csv(buf, index_col=0, sep="\t")
 
 
-def cauchy_combine(pvalue_frames) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Equal-weight Cauchy combination; ``p == 1`` contributes ``tan(-pi/2)``."""
+SMALL_P_METHODS = ("acat", "legacy")
+
+
+def cauchy_combine(pvalue_frames, small_p_method: str = "acat"):
+    """Equal-weight Cauchy combination of module p-values (``combine_pvalues``).
+
+    The statistic averages ``tan(pi * (0.5 - p))`` over the modules, whose extremes the
+    formula does not define: ``p = 0`` gives ``+inf``, ``p = 1`` gives ``-inf``. How these
+    are handled decides whether one module can veto the combination, which is why FastCCC
+    1.1.0 changed it.
+
+    ``small_p_method="acat"`` (default): a p-value of exactly 1 (a summary of 0, e.g. the
+    median of a gene expressed in fewer than half of the cells) enters as ``1 - 1/d``, so
+    it counts as the weakest possible evidence instead of as an infinite veto; p-values
+    below 1e-15 enter as ``1 / (p * pi)``, the ACAT tail approximation, so an exact 0 gives
+    a combined p-value of 0. With a single module nothing is truncated.
+
+    ``small_p_method="legacy"``: the rule of the published 1.0.x method, where ``p = 1``
+    enters as ``tan(-pi/2)`` and pins the combined p-value to 1.
+    """
+    if small_p_method not in SMALL_P_METHODS:
+        raise ValueError(f"small_p_method must be one of {SMALL_P_METHODS}, got {small_p_method!r}")
     frames = list(pvalue_frames)
-    mat = np.concatenate([np.expand_dims(f.values, axis=1) for f in frames], axis=1)
-    weight = np.ones(len(frames)) / len(frames)
-    T = mat.copy()
-    T[np.where(mat == 1)] = np.tan(-np.pi / 2)
-    ne = np.where(mat != 1)
-    T[ne] = np.tan(np.pi * (0.5 - T[ne]))
-    T = weight @ T
-    P = 0.5 - np.arctan(T) / np.pi
+    if not frames:
+        raise ValueError("cauchy_combine needs at least one p-value frame.")
+    P = np.clip(np.concatenate([np.expand_dims(f.values, axis=1) for f in frames], axis=1), 0.0, 1.0)
+    d = P.shape[1]
+    T = np.empty_like(P)
+    if small_p_method == "acat":
+        if d > 1:  # a single module has nothing to combine with: p = 1 must stay 1
+            P = np.where(P >= 1.0, 1.0 - 1.0 / d, P)
+        small = P < 1e-15
+        T[~small] = np.tan(np.pi * (0.5 - P[~small]))
+        with np.errstate(divide="ignore"):
+            T[small] = 1.0 / (P[small] * np.pi)
+    else:
+        T[...] = np.tan(np.pi * (0.5 - np.where(P <= 1e-16, 0.0, P)))
+    S = np.tensordot(np.ones(d) / d, np.moveaxis(T, 1, 0), axes=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        # upper tail of the standard Cauchy; 1 / (pi * S) keeps precision for huge statistics
+        Pc = np.where(S > 1e15, 1.0 / (np.pi * S), 0.5 - np.arctan(S) / np.pi)
     ref = frames[0]
-    return (pd.DataFrame(T, index=ref.index, columns=ref.columns),
-            pd.DataFrame(P, index=ref.index, columns=ref.columns))
+    return (pd.DataFrame(S, index=ref.index, columns=ref.columns),
+            pd.DataFrame(Pc, index=ref.index, columns=ref.columns))
 
 
 # --------------------------------------------------------------------------- drivers
 def statistical_analysis(data: FastCCCInput, *, single_unit_summary: str = "Mean",
                          complex_aggregation: str = "Minimum", LR_combination: str = "Arithmetic",
-                         min_percentile: float = 0.1, use_DEG: bool = False):
+                         min_percentile: float = 0.1, use_DEG: bool = False,
+                         quantile_method: str = "closed"):
     """One FastCCC scoring branch (``statistical_analysis_method``)."""
     kind, quantile, min_percentile = _parse_summary(single_unit_summary, min_percentile)
     if complex_aggregation not in ("Minimum", "Average"):
@@ -305,7 +339,8 @@ def statistical_analysis(data: FastCCCInput, *, single_unit_summary: str = "Mean
     scores = _combine_complex_scores(scores, ct, complex_aggregation)
     strength = _interaction_strength(scores, it, LR_combination)
     tested = _percent_filter(_cluster_percents(counts, labels, ct), it, min_percentile)
-    nulls = _mean_null(counts, labels) if kind == "Mean" else _quantile_null(counts, labels, quantile)
+    nulls = (_mean_null(counts, labels) if kind == "Mean"
+             else _quantile_null(counts, labels, quantile, method=quantile_method))
     nulls = _combine_complex_nulls(nulls, ct, complex_aggregation)
     pvals = _pvalues(nulls, it, strength, tested, LR_combination)
     if use_DEG:
@@ -315,7 +350,8 @@ def statistical_analysis(data: FastCCCInput, *, single_unit_summary: str = "Mean
 
 def cauchy_analysis(data: FastCCCInput, *, single_unit_summary_list=DEFAULT_CAUCHY_SUMMARIES,
                     complex_aggregation_list=DEFAULT_CAUCHY_COMPLEX, LR_combination_list=DEFAULT_CAUCHY_LR,
-                    min_percentile: float = 0.1, use_DEG: bool = False):
+                    min_percentile: float = 0.1, use_DEG: bool = False,
+                    small_p_method: str = "acat", quantile_method: str = "closed"):
     """Every branch + Cauchy combination (``Cauchy_combination_of_statistical_analysis_methods``)."""
     counts, labels, ct, it = data.counts, data.labels, data.complex_table, data.interactions
     percents = _cluster_percents(counts, labels, ct)
@@ -335,7 +371,7 @@ def cauchy_analysis(data: FastCCCInput, *, single_unit_summary_list=DEFAULT_CAUC
                 key = f"{summary}_{cagg}_{lr}"
                 branches[key] = _tsv_roundtrip(pvals)
                 strengths.append(_tsv_roundtrip(strength))
-    _, pvals = cauchy_combine(branches.values())
+    _, pvals = cauchy_combine(branches.values(), small_p_method=small_p_method)
     pvals = _tsv_roundtrip(pvals)
     if use_DEG:
         scores = _combine_complex_scores(_cluster_mean(counts, labels), ct, "Minimum")
@@ -352,8 +388,13 @@ def run_fastccc_engine(X, labels, var_names, db: CPDBTables, *, single_unit_summ
                        complex_aggregation_list=DEFAULT_CAUCHY_COMPLEX,
                        LR_combination_list=DEFAULT_CAUCHY_LR, use_DEG: bool = False,
                        convert_type: str = "hgnc_symbol", select_list=None,
-                       filter_: bool = False) -> FastCCCResult:
+                       filter_: bool = False, small_p_method: str = "acat",
+                       quantile_method: str = "closed") -> FastCCCResult:
     """Run FastCCC on ``X`` (cells x genes, log1p-normalised) with group ``labels``."""
+    if small_p_method not in SMALL_P_METHODS:
+        raise ValueError(f"small_p_method must be one of {SMALL_P_METHODS}, got {small_p_method!r}")
+    if quantile_method not in ("closed", "grid"):
+        raise ValueError(f"quantile_method must be 'closed' or 'grid', got {quantile_method!r}")
     groups = sorted(set(np.asarray(labels).astype(str)))
     if any("|" in g for g in groups):
         raise ValueError("Group labels must not contain '|'.")
@@ -366,11 +407,13 @@ def run_fastccc_engine(X, labels, var_names, db: CPDBTables, *, single_unit_summ
         strength, pvals, tested, branches = cauchy_analysis(
             data, single_unit_summary_list=single_unit_summary_list,
             complex_aggregation_list=complex_aggregation_list, LR_combination_list=LR_combination_list,
-            min_percentile=min_percentile, use_DEG=use_DEG)
+            min_percentile=min_percentile, use_DEG=use_DEG,
+            small_p_method=small_p_method, quantile_method=quantile_method)
     else:
         strength, pvals, tested = statistical_analysis(
             data, single_unit_summary=single_unit_summary, complex_aggregation=complex_aggregation,
-            LR_combination=LR_combination, min_percentile=min_percentile, use_DEG=use_DEG)
+            LR_combination=LR_combination, min_percentile=min_percentile, use_DEG=use_DEG,
+            quantile_method=quantile_method)
     sizes = Counter(data.labels)
     return FastCCCResult(strength=strength, pvalues=pvals, tested=tested.astype(bool),
                          interactions=data.interactions, groups=sorted(sizes),

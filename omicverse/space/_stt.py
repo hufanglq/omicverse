@@ -458,8 +458,8 @@ class STT(object):
 
         Returns
         -------
-        matplotlib.figure.Figure
-            Top-gene visualization.
+        matplotlib.axes.Axes
+            Axes of the last gene subplot.
 
         Notes:
             - Highlights genes driving state transitions

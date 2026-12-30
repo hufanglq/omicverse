@@ -8,7 +8,7 @@ import pandas as pd
 import xgboost as xgb
 
 from .. import settings
-from ._base_algorithm import BaseAlgorithm
+from ..algorithms._base_algorithm import BaseAlgorithm
 
 
 class XGboost(BaseAlgorithm):
@@ -37,16 +37,21 @@ class XGboost(BaseAlgorithm):
         labels_key: str | None = "_labels_annotation",
         layer_key: str | None = None,
         result_key: str | None = "popv_xgboost_prediction",
-        classifier_dict: dict | None = None,
+        classifier_dict: str | None = {},
     ) -> None:
-        super().__init__(batch_key=batch_key, labels_key=labels_key, result_key=result_key)
+        super().__init__(
+            batch_key=batch_key,
+            labels_key=labels_key,
+            result_key=result_key,
+        )
+
         self.layer_key = layer_key
         self.classifier_dict = {
             "tree_method": "hist",
             "device": "cuda" if settings.cuml else "cpu",
             "objective": "multi:softprob",
         }
-        if classifier_dict:
+        if classifier_dict is not None:
             self.classifier_dict.update(classifier_dict)
 
     def predict(self, adata):
@@ -59,46 +64,44 @@ class XGboost(BaseAlgorithm):
             Anndata object. Results are stored in adata.obs[self.result_key].
         """
         logging.info(f'Computing XGboost classifier. Storing prediction in adata.obs["{self.result_key}"]')
-        
-        # Create a boolean mask for relabeling cells
-        relabel_mask = adata.obs["_predict_cells"] == "relabel"
-        subset = adata[relabel_mask]
-        
-        # Select layer if provided, otherwise use adata.X
+
+        subset = adata[adata.obs["_predict_cells"] == "relabel"]
         test_x = subset.layers[self.layer_key] if self.layer_key else subset.X
         test_y = subset.obs[self.labels_key].cat.codes.to_numpy()
+        dtest = xgb.DMatrix(test_x, test_y)
 
-        dtest = xgb.DMatrix(test_x, label=test_y)
-
-        model_path = os.path.join(adata.uns["_save_path_trained_models"], "xgboost_classifier.model")
         if adata.uns["_prediction_mode"] == "retrain":
             train_idx = adata.obs["_ref_subsample"]
-            training_data = adata[train_idx]
-            train_x = training_data.layers[self.layer_key] if self.layer_key else training_data.X
+            train_x = adata[train_idx].layers[self.layer_key] if self.layer_key else adata[train_idx].X
             train_y = adata.obs.loc[train_idx, self.labels_key].cat.codes.to_numpy()
-            dtrain = xgb.DMatrix(train_x, label=train_y)
+            dtrain = xgb.DMatrix(train_x, train_y)
+            self.classifier_dict["num_class"] = len(adata.uns["label_categories"]) - 1
 
-            self.classifier_dict["num_class"] = len(adata.uns["label_categories"])
             bst = xgb.train(self.classifier_dict, dtrain, num_boost_round=300)
-            bst.save_model(model_path)
+            bst.save_model(os.path.join(adata.uns["_save_path_trained_models"], "xgboost_classifier.model"))
         else:
             bst = xgb.Booster({"device": "cuda" if False else "cpu"})
-            bst.load_model(model_path)
+            bst.load_model(os.path.join(adata.uns["_save_path_trained_models"], "xgboost_classifier.model"))
 
         output_probabilities = bst.predict(dtest)
-        # Zero the probability for the unknown celltype
-        unknown_idx = list(adata.uns["label_categories"]).index(adata.uns["unknown_celltype_label"])
-        output_probabilities[:, unknown_idx] = 0.0
-
-        # Map predictions back to cell-type labels
-        predicted_labels = adata.uns["label_categories"][np.argmax(output_probabilities, axis=1)]
         if self.result_key not in adata.obs.columns:
             adata.obs[self.result_key] = adata.uns["unknown_celltype_label"]
-        adata.obs.loc[relabel_mask, self.result_key] = predicted_labels
-
-        # Optionally assign maximum prediction probability per cell
+        adata.obs.loc[adata.obs["_predict_cells"] == "relabel", self.result_key] = adata.uns["label_categories"][
+            np.argmax(output_probabilities, axis=1)
+        ]
         if self.return_probabilities:
-            prob_key = f"{self.result_key}_probabilities"
-            if prob_key not in adata.obs.columns:
-                adata.obs[prob_key] = pd.Series(dtype="float64")
-            adata.obs.loc[relabel_mask, prob_key] = np.max(output_probabilities, axis=1).astype(float)
+            if f"{self.result_key}_probabilities" not in adata.obs.columns:
+                adata.obs[f"{self.result_key}_probabilities"] = pd.Series(dtype="float64")
+            if f"{self.result_key}_probabilities" not in adata.obsm:
+                adata.obsm[f"{self.result_key}_probabilities"] = pd.DataFrame(
+                    np.nan,
+                    index=adata.obs_names,
+                    columns=adata.uns["label_categories"][:-1],
+                )
+            adata.obs.loc[
+                adata.obs["_predict_cells"] == "relabel",
+                f"{self.result_key}_probabilities",
+            ] = np.max(output_probabilities, axis=1).astype(float)
+            adata.obsm[f"{self.result_key}_probabilities"].loc[adata.obs["_predict_cells"] == "relabel", :] = (
+                output_probabilities.astype(float)
+            )

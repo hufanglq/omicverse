@@ -1,6 +1,8 @@
 import numpy as np
-
+from contextlib import suppress
 from math import ceil
+from tensorflow import constant
+from tensorflow.data import Dataset
 from sklearn.cluster import KMeans
 from copy import deepcopy
 
@@ -35,7 +37,6 @@ def anndata_to_train_val(ad, layer=None, nfeat=None, train_frac=0.95,
   * spatial coordinates in ad.obsm['spatial']
   * features (cols) of ad sorted in decreasing importance (eg with deviance)
   """
-  from contextlib import suppress
   if nfeat is not None: ad = ad[:,:nfeat]
   N = ad.shape[0]
   Ntr = round(train_frac*N)
@@ -71,7 +72,6 @@ def minibatch_size_adjust(num_obs,batch_size):
   num_obs : number of observations in full data
   batch_size : maximum size of a minibatch
   """
-  
   nbatch = ceil(num_obs/float(batch_size))
   return int(ceil(num_obs/nbatch))
 
@@ -81,9 +81,6 @@ def prepare_datasets_tf(Dtrain,Dval=None,shuffle=False,batch_size=None):
   Dtrain must contain the key "Y"
   Returns a from_tensor_slices conversion of Dtrain and a dict of tensors for Dval
   """
-  
-  from tensorflow import constant
-  from tensorflow.data import Dataset
   Ntr = Dtrain["Y"].shape[0]
   if batch_size is None:
     #ie one batch containing all observations by default

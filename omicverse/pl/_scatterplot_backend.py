@@ -401,8 +401,14 @@ def embedding(
         # Set orders
         if isinstance(size, np.ndarray):
             size = np.array(size)[order]
-        color_source_vector = color_source_vector[order]
-        color_vector = color_vector[order]
+        if isinstance(color_source_vector, pd.Series):
+            color_source_vector = color_source_vector.iloc[order]
+        else:
+            color_source_vector = color_source_vector[order]
+        if isinstance(color_vector, pd.Series):
+            color_vector = color_vector.iloc[order]
+        else:
+            color_vector = color_vector[order]
         coords = basis_values[:, dims][order, :]
 
         # if plotting multiple panels, get the ax from the grid spec
@@ -1328,12 +1334,7 @@ def _add_categorical_legend(
 
     if legend_loc == 'right margin':
         for label in cats:
-            # `_get_palette` normalises category keys via `str(x)` (see
-            # `_obs_to_categorical`), so palette keys are strings even when
-            # the underlying Categorical still carries ints/bools/etc.
-            # Fall back to the stringified label, then na_color, before
-            # raising so integer-keyed `adata.obs` columns don't blow up
-            # the legend loop.
+            # palette keys are str(category): fall back to str(label), then na_color
             color = palette.get(label)
             if color is None:
                 color = palette.get(str(label), na_color)
@@ -1710,9 +1711,18 @@ def _color_vector(
             k: to_hex(v)
             for k, v in _get_palette(adata, values_key, palette=palette).items()
         }
-        # If color_map does not have unique values, this can be slow as the
-        # result is not categorical
-        color_vector = pd.Categorical(values.map(color_map))
+        # palette keys are str(category): map by codes so int/float/bool cats match
+        na_hex = to_hex(na_color)
+        # values may be a Series or a bare pd.Categorical
+        cat = values.cat if isinstance(values, pd.Series) else values
+        lut = np.array(
+            [color_map.get(str(c), na_hex) for c in cat.categories],
+            dtype=object,
+        )
+        codes = np.asarray(cat.codes)
+        color_vector = pd.Categorical(
+            np.where(codes >= 0, lut[np.clip(codes, 0, None)], na_hex)
+        )
 
         # Set color to 'missing color' for all missing values
         if color_vector.isna().any():

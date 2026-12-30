@@ -10,11 +10,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Gene feature model combining genomic coordinates with transcript lookups."""
+
+from functools import cached_property
 
 from .locus_with_genome import LocusWithGenome
 
 
 class Gene(LocusWithGenome):
+    """Annotated gene feature localized to a reference genome.
+
+    Parameters
+    ----------
+    gene_id : str
+        Stable gene identifier (e.g. ``"ENSG00000141510"``).
+    gene_name : str or None
+        Gene symbol (e.g. ``"TP53"``), or ``None`` if absent from the GTF.
+    contig : str
+        Chromosome or contig name.
+    start : int
+        One-based inclusive start coordinate on ``contig``.
+    end : int
+        One-based inclusive end coordinate on ``contig``.
+    strand : str
+        Strand orientation (``"+"`` or ``"-"``).
+    biotype : str or None
+        Ensembl gene biotype (e.g. ``"protein_coding"``).
+    genome : Genome
+        Genome annotation database containing this gene.
+    """
+
     def __init__(self, gene_id, gene_name, contig, start, end, strand, biotype, genome):
         LocusWithGenome.__init__(
             self,
@@ -63,7 +88,7 @@ class Gene(LocusWithGenome):
 
     def __eq__(self, other):
         return (
-            other.__class__ is Gene
+            type(self) is type(other)
             and self.id == other.id
             and self.genome == other.genome
         )
@@ -77,7 +102,43 @@ class Gene(LocusWithGenome):
         state_dict["gene_name"] = self.gene_name
         return state_dict
 
-    #@memoized_property
+    @cached_property
+    def gene_version(self):
+        """
+        Ensembl annotation version for this gene (int) or None if the GTF
+        did not provide a gene_version attribute.
+        """
+        if not self.db.column_exists("gene", "gene_version"):
+            return None
+        result = self.db.query_one(
+            select_column_names=["gene_version"],
+            filter_column="gene_id",
+            filter_value=self.id,
+            feature="gene",
+            required=False,
+        )
+        if not result or not result[0]:
+            return None
+        return int(result[0])
+
+    @property
+    def version(self):
+        """Alias for `gene_version`."""
+        return self.gene_version
+
+    @property
+    def versioned_gene_id(self):
+        """``gene_id.gene_version`` when a version is available, else ``gene_id``."""
+        if self.gene_version is None:
+            return self.gene_id
+        return "%s.%d" % (self.gene_id, self.gene_version)
+
+    @property
+    def versioned_id(self):
+        """Alias for `versioned_gene_id`."""
+        return self.versioned_gene_id
+
+    @cached_property
     def transcripts(self):
         """
         Property which dynamically construct transcript objects for all
@@ -99,8 +160,9 @@ class Gene(LocusWithGenome):
             self.genome.transcript_by_id(result[0]) for result in transcript_id_results
         ]
 
-    #@memoized_property
+    @cached_property
     def exons(self):
+        """Unique `Exon` objects across all transcripts of this gene, sorted by locus."""
         exon_set = set([])
         for transcript in self.transcripts:
             for exon in transcript.exons:

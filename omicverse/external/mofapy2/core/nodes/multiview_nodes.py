@@ -13,12 +13,14 @@ All multiview nodes have the following main attributes:
 - nodes: a list with the (single-view) nodes
 """
 
+import scipy as s
 import numpy as np
 
 from .basic_nodes import Node
 from .variational_nodes import Variational_Node
 
 # TODO : check add Basic_Multiview_Mixed_Node(Node,Multiview_Constant_Node)
+
 
 class Multiview_Node(Node):
     """General class for a multiview node"""
@@ -183,5 +185,3 @@ class Multiview_Mixed_Node(Multiview_Constant_Node, Multiview_Variational_Node):
             if isinstance(self.nodes[m], Variational_Node):
                 lb += self.nodes[m].calculateELBO() * weights[m]
         return lb
-
-

@@ -1466,7 +1466,10 @@ def get_gene_expression_pyomic(via0, gene_exp:pd.DataFrame, cmap:str='jet', figs
     sc_bp_original = via0.single_cell_bp
     n_terminal_states = sc_bp_original.shape[1]
 
-    palette = cm.get_cmap(cmap, n_terminal_states)
+    if hasattr(matplotlib, 'colormaps'):
+        palette = matplotlib.colormaps[cmap].resampled(n_terminal_states)
+    else:
+        palette = matplotlib.cm.get_cmap(cmap, n_terminal_states)
     cmap_ = palette(range(n_terminal_states))
     n_genes = gene_exp.shape[1]
 

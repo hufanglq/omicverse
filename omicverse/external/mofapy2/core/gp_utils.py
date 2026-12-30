@@ -1,3 +1,8 @@
+"""
+Utility funcions for the Gaussian process calculations of the Sigma Node
+"""
+
+import scipy as s
 import scipy.spatial as SS
 import numpy as np
 

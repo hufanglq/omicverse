@@ -2,6 +2,10 @@
 Module to train a bioFAM model
 """
 
+import scipy as s
+import pandas as pd
+import numpy as np
+
 from ..core.BayesNet import BayesNet
 
 

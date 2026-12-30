@@ -961,6 +961,8 @@ def build_source(adata, *, layer=None, genes=None, obs=None, device="auto",
     # in-memory AnnData
     if sel is not None:
         X = X[:, sel]
+    if hasattr(X, 'get') and callable(X.get):
+        X = X.get()
     if not sp.issparse(X):
         X = sp.csr_matrix(np.asarray(X))
     X = X.tocsr()

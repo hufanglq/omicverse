@@ -1308,8 +1308,8 @@ def visium_10x_hd_cellpose_he(
         # destripe and scaled_he_image create spatial metadata needed downstream
         if spatial_key not in adata.obsm:
             destripe(adata)
-            scaled_he_image(adata, mpp=mpp, buffer=buffer, save_path=None,
-                            backend=backend)
+            scaled_he_image(adata, mpp=mpp, buffer=buffer, save_path=None)
+                            # backend=backend)
     if prob_thresh is None:
         prob_thresh = {"cellpose": 0, "stardist": 0.01}.get(method)
     if prob_thresh is not None:
@@ -1454,7 +1454,7 @@ def visium_10x_hd_cellpose_gex(
     None
         Writes ``labels_gex`` back into ``adata``.
     """
-    from ..external.bin2cell import grid_image, cellseg, insert_labels,destripe
+    from ..external.bin2cell import grid_image, cellseg, insert_labels,destripe,check_array_coordinates
     #if gex_save_path's file exist, jump grid_image to stardist
     if obs_key not in adata.obs.keys():
         destripe(adata)
@@ -1479,9 +1479,13 @@ def visium_10x_hd_cellpose_gex(
             backend=method,
             **kwargs,
             )
+    # basis="array" reads uns["bin2cell"]["array_check"], which grid_image() creates;
+    # the cached-tiff branch above skips grid_image, so make sure it exists here.
+    if "bin2cell" not in adata.uns or "array_check" not in adata.uns["bin2cell"]:
+        check_array_coordinates(adata)
     insert_labels(adata, 
                   labels_npz_path=gex_save_path.replace(".tiff", ".npz"), 
-                  basis="spatial", 
+                  basis="spatial", #"array", 
                   spatial_key=f"spatial_cropped_{buffer}_buffer",
                   mpp=mpp, 
                   labels_key="labels_gex"
@@ -1606,7 +1610,7 @@ def bin2cell(
         labels_key=labels_key,
         spatial_keys=spatial_keys,
         diameter_scale_factor=diameter_scale_factor,
-        show_progress=show_progress,
+        # show_progress=show_progress,
     )
 
     if add_geometry:

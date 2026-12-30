@@ -1,6 +1,7 @@
 from __future__ import division
-from .. import gpu_utils
-from ..distributions import *
+from ...core import gpu_utils
+from ...core.distributions import *
+import scipy as s
 import numpy as np
 
 # Import manually defined functions
@@ -200,4 +201,3 @@ class ZgU_node(UnivariateGaussian_Unobserved_Variational_Node):
         for k in range(self.dim[1]):
             elbo += self.calculateELBO_k(k)
         return elbo
-

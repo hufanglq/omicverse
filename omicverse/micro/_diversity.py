@@ -25,7 +25,7 @@ from ._utils import dense as _dense, rarefy_counts as _rarefy_counts
 ALPHA_METRICS = (
     "shannon",
     "simpson",
-    "observed_otus",   # aka Observed ASVs
+    "sobs",   # aka Observed ASVs
     "chao1",
     "faith_pd",
     "pielou_e",
@@ -102,7 +102,7 @@ def _tree_object(adata: "ad.AnnData"):
     category="microbiome",
     description="Alpha diversity: per-sample richness / evenness metrics via scikit-bio.",
     examples=[
-        "ov.micro.Alpha(adata).run(metrics=['shannon', 'observed_otus'])",
+        "ov.micro.Alpha(adata).run(metrics=['shannon', 'sobs'])",
     ],
     related=["micro.Beta", "micro.Ordinate"],
 )
@@ -141,13 +141,13 @@ class Alpha:
         category="microbiome",
         description="Compute alpha-diversity metrics (Shannon / Observed / Simpson / Chao1 / Faith PD) and merge into adata.obs.",
         examples=[
-            "ov.micro.Alpha(adata).run(['shannon', 'observed_otus'])",
+            "ov.micro.Alpha(adata).run(['shannon', 'sobs'])",
         ],
         related=["micro.Beta", "micro.Ordinate"],
     )
     def run(
         self,
-        metrics: Union[str, Sequence[str]] = ("shannon", "observed_otus"),
+        metrics: Union[str, Sequence[str]] = ("shannon", "sobs"),
         write_to_obs: bool = True,
         tree_key: str = "tree",
     ) -> pd.DataFrame:
@@ -218,21 +218,21 @@ class Alpha:
         return self.run("shannon")["shannon"]
 
     @register_function(
-        aliases=['Alpha.observed', 'observed_otus', 'alpha_observed'],
+        aliases=['Alpha.observed', 'sobs', 'alpha_observed'],
         category='microbiome',
-        description='Per-sample observed-OTU richness; depth-sensitive convenience wrapper around Alpha.run(["observed_otus"]).',
+        description='Per-sample observed-OTU richness; depth-sensitive convenience wrapper around Alpha.run(["sobs"]).',
         examples=["ov.micro.Alpha(adata, rarefy_depth=10000).observed()"],
         related=['micro.Alpha', 'micro.Alpha.run'],
     )
     def observed(self) -> pd.Series:
         """Per-sample observed-OTU count.
 
-        Convenience wrapper for ``self.run('observed_otus')['observed_otus']``.
+        Convenience wrapper for ``self.run('sobs')['sobs']``.
         Number of distinct ASVs / OTUs with non-zero counts in each sample.
         Strongly depth-dependent — always rarefy first or pair with a
         depth-corrected metric (``chao1``, ``faith_pd``).
         """
-        return self.run("observed_otus")["observed_otus"]
+        return self.run("sobs")["sobs"]
 
 
 # ----------------------------------------------------------------------------

@@ -261,9 +261,16 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
         plt.close(fig)
         return img_str
     
+    # [fix_lazy_report_content]
     # Extract analysis status and parameters
     status = adata.uns.get('status', {})
     status_args = adata.uns.get('status_args', {})
+    # lazy() never records these two steps in uns['status']; derive them from
+    # the artefacts it does produce so the pipeline table is accurate
+    if 'bench_res' in adata.uns or 'bench_best_res' in adata.uns:
+        status['eval_bench'] = True
+    if 'best_clusters' in adata.obs:
+        status['eval_clusters'] = True
     
     # Basic data information
     n_cells = adata.n_obs
@@ -276,6 +283,7 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
     n_clusters = len(adata.obs['best_clusters'].unique()) if 'best_clusters' in adata.obs else 0
     
     # 生成两种模式的图像
+    # [fix_lazy_report_qc_params]
     plots = {"day": {}, "night": {}}
     
     for mode in ["day", "night"]:
@@ -286,17 +294,43 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
             plt.style.use('default')
         
         # 1. QC metrics violin plot
-        if all(col in adata.obs for col in ['detected_genes', 'nUMIs', 'mito_perc']):
-            fig, axes = plt.subplots(1, 3, figsize=(15, 5), 
-                                    facecolor=color_schemes[mode]["plot_bg"])
-            for i,key in enumerate(['detected_genes', 'nUMIs', 'mito_perc']):
+        _qc_keys = [k for k in ['detected_genes', 'nUMIs', 'mito_perc'] if k in adata.obs]
+
+        def _qc_range(_key):
+            _a = np.asarray(adata.obs[_key], dtype=float)
+            _a = _a[~np.isnan(_a)]
+            return (float(_a.min()), float(_a.max())) if _a.size else (0.0, 0.0)
+
+        if _qc_keys:
+            _varying = [k for k in _qc_keys if _qc_range(k)[1] > _qc_range(k)[0]]
+            _flat = [k for k in _qc_keys if k not in _varying]
+            if not _varying:  # degenerate input: still show the first metric
+                _varying, _flat = _qc_keys[:1], _qc_keys[1:]
+            fig, _axes = plt.subplots(
+                1, len(_varying), figsize=(5 * len(_varying), 5),
+                facecolor=color_schemes[mode]["plot_bg"], squeeze=False,
+            )
+            axes = _axes[0]
+            for i, key in enumerate(_varying):
                 half_violin_boxplot(
                     adata,
                     key,
                     groupby=sample_key,
                     ax=axes[i],
+                    show=False,
                 )
-            
+                # adapt the y-range to the data instead of matplotlib's fixed
+                # auto-margins (they squash a metric with a narrow spread)
+                _lo, _hi = _qc_range(key)
+                _pad = (_hi - _lo) * 0.05 if _hi > _lo else max(abs(_lo) * 1e-3, 1e-3)
+                axes[i].set_ylim(_lo - _pad, _hi + _pad)
+            if _flat:
+                _notes = []
+                for _k in _flat:
+                    _lo = _qc_range(_k)[0]
+                    _notes.append(f"{_k} = {_lo:g} (constant, not plotted)")
+                fig.text(0.5, 0.01, "; ".join(_notes), ha='center',
+                         fontsize=9, color='#888888')
             plt.suptitle('Quality Control Metrics Distribution', fontsize=16, y=1.02)
             plots[mode]['qc_violin'] = fig_to_base64(fig, mode)
         
@@ -374,17 +408,22 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
             plots[mode]['batch_correction'] = fig_to_base64(fig, mode)
         
         # 4. Clustering visualization with multiple methods
-        if 'best_clusters' in adata.obs and 'X_mde' in adata.obsm:
+        emb_basis = None
+        for _cand in ('X_mde', 'X_umap', 'X_pca'):
+            if _cand in adata.obsm:
+                emb_basis = _cand
+                break
+        if 'best_clusters' in adata.obs and emb_basis is not None:
             # Create a larger figure for multiple clustering results
             fig, axes = plt.subplots(2, 3, figsize=(12, 8), facecolor=color_schemes[mode]["plot_bg"])
             
             # Best clusters (MDE)
-            embedding(adata, basis='X_mde', color='best_clusters', ax=axes[0,0],
+            embedding(adata, basis=emb_basis, color='best_clusters', ax=axes[0,0],
                            show=False, frameon='small', title='Best Clusters (SCCAF)')
             
             # Additional clustering methods if available
             if 'leiden_clusters_L1' in adata.obs:
-                embedding(adata, basis='X_mde', color='leiden_clusters_L1', ax=axes[0,1],
+                embedding(adata, basis=emb_basis, color='leiden_clusters_L1', ax=axes[0,1],
                                show=False, frameon='small', title='Leiden Clusters (L1)')
             else:
                 axes[0,1].text(0.5, 0.5, 'Leiden L1\nNot Available', ha='center', va='center', transform=axes[0,1].transAxes)
@@ -392,7 +431,7 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
                 axes[0,1].set_yticks([])
             
             if 'louvain_clusters_L1' in adata.obs:
-                embedding(adata, basis='X_mde', color='louvain_clusters_L1', ax=axes[0,2],
+                embedding(adata, basis=emb_basis, color='louvain_clusters_L1', ax=axes[0,2],
                                show=False, frameon='small', title='Louvain Clusters (L1)')
             else:
                 axes[0,2].text(0.5, 0.5, 'Louvain L1\nNot Available', ha='center', va='center', transform=axes[0,2].transAxes)
@@ -401,12 +440,12 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
             
             # Sample distribution if available
             if sample_key and sample_key in adata.obs:
-                embedding(adata, basis='X_mde', color=sample_key, ax=axes[1,0],
+                embedding(adata, basis=emb_basis, color=sample_key, ax=axes[1,0],
                                show=False, frameon='small', title='Sample Distribution')
             else:
                 # Alternative: show total UMI counts
                 if 'total_counts' in adata.obs:
-                    embedding(adata, basis='X_mde', color='total_counts', ax=axes[1,0],
+                    embedding(adata, basis=emb_basis, color='total_counts', ax=axes[1,0],
                                    show=False, frameon='small', title='Total UMI Counts')
                 else:
                     axes[1,0].text(0.5, 0.5, 'Sample Info\nNot Available', ha='center', va='center', transform=axes[1,0].transAxes)
@@ -415,7 +454,7 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
             
             # Additional clustering methods (L2)
             if 'leiden_clusters_L2' in adata.obs:
-                embedding(adata, basis='X_mde', color='leiden_clusters_L2', ax=axes[1,1],
+                embedding(adata, basis=emb_basis, color='leiden_clusters_L2', ax=axes[1,1],
                                show=False, frameon='small', title='Leiden Clusters (L2)')
             else:
                 axes[1,1].text(0.5, 0.5, 'Leiden L2\nNot Available', ha='center', va='center', transform=axes[1,1].transAxes)
@@ -423,7 +462,7 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
                 axes[1,1].set_yticks([])
             
             if 'louvain_clusters_L2' in adata.obs:
-                embedding(adata, basis='X_mde', color='louvain_clusters_L2', ax=axes[1,2],
+                embedding(adata, basis=emb_basis, color='louvain_clusters_L2', ax=axes[1,2],
                                show=False, frameon='small', title='Louvain Clusters (L2)')
             else:
                 axes[1,2].text(0.5, 0.5, 'Louvain L2\nNot Available', ha='center', va='center', transform=axes[1,2].transAxes)
@@ -434,21 +473,21 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
             plots[mode]['clustering'] = fig_to_base64(fig, mode)
         
         # Fallback for simpler clustering visualization
-        elif 'best_clusters' in adata.obs and 'X_mde' in adata.obsm:
+        elif 'best_clusters' in adata.obs and emb_basis is not None:
             fig, axes = plt.subplots(1, 2, figsize=(16, 6), facecolor=color_schemes[mode]["plot_bg"])
             
             # Clusters
-            embedding(adata, basis='X_mde', color='best_clusters', ax=axes[0],
+            embedding(adata, basis=emb_basis, color='best_clusters', ax=axes[0],
                            show=False, frameon='small', title='Final Clusters')
             
             # Sample distribution if available
             if sample_key and sample_key in adata.obs:
-                embedding(adata, basis='X_mde', color=sample_key, ax=axes[1],
+                embedding(adata, basis=emb_basis, color=sample_key, ax=axes[1],
                                show=False, frameon='small', title='Sample Distribution')
             else:
                 # Alternative: show total UMI counts
                 if 'total_counts' in adata.obs:
-                    embedding(adata, basis='X_mde', color='total_counts', ax=axes[1],
+                    embedding(adata, basis=emb_basis, color='total_counts', ax=axes[1],
                                    show=False, frameon='small', title='Total UMI Counts')
             
             plt.tight_layout()
@@ -552,12 +591,22 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
     
     # QC Section
     if 'qc_violin' in plots['day']:
+        _qc_args = status_args.get('qc', {})
+        if not _qc_args:  # fall back to the thresholds actually applied
+            _qc_args = {
+                'mito_perc': 0.2 if 'mito_perc' in adata.obs else None,
+                'nUMIs': 500 if 'nUMIs' in adata.obs else None,
+                'detected_genes': 250 if 'detected_genes' in adata.obs else None,
+            }
+        _mt = _qc_args.get('mito_perc')
+        _umi = _qc_args.get('nUMIs')
+        _gene = _qc_args.get('detected_genes')
         sections_html['qc_section'] = generator.render_section('qc', 
             qc_plot_day=plots['day']['qc_violin'],
             qc_plot_night=plots['night']['qc_violin'],
-            mito_threshold=status_args.get('qc', {}).get('mito_perc', 'N/A'),
-            min_umis=status_args.get('qc', {}).get('nUMIs', 'N/A'),
-            min_genes=status_args.get('qc', {}).get('detected_genes', 'N/A')
+            mito_threshold=(f"{float(_mt) * 100:.0f}%" if isinstance(_mt, (int, float)) else "not recorded"),
+            min_umis=(f"{int(_umi):,}" if isinstance(_umi, (int, float)) else "not recorded"),
+            min_genes=(f"{int(_gene):,}" if isinstance(_gene, (int, float)) else "not recorded")
         )
     else:
         sections_html['qc_section'] = ""
@@ -617,9 +666,29 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
     
     # Benchmark Section
     if 'bench_res' in adata.uns:
+        bench_res = adata.uns['bench_res']
+        best_method = adata.uns.get('bench_best_res', '')
+        benchmark_rows = []
+        for _method in bench_res.index.tolist():
+            def _score(_col):
+                try:
+                    return float(bench_res.loc[_method, _col])
+                except Exception:
+                    return float('nan')
+            _is_best = str(_method) == str(best_method)
+            _badge = 'status-badge status-success' if _is_best else 'status-badge'
+            _label = 'Best' if _is_best else 'Candidate'
+            benchmark_rows.append(
+                f"<tr><td>{_method}</td>"
+                f"<td>{_score('Batch correction'):.3f}</td>"
+                f"<td>{_score('Bio conservation'):.3f}</td>"
+                f"<td>{_score('Total'):.3f}</td>"
+                f"<td><span class=\"{_badge}\">{_label}</span></td></tr>"
+            )
         sections_html['benchmark_section'] = generator.render_section('benchmark',
-            bench_res=adata.uns['bench_res'],
-            best_method=adata.uns['bench_best_res']
+            benchmark_rows=''.join(benchmark_rows),
+            bench_res=bench_res,
+            best_method=best_method
         )
     else:
         sections_html['benchmark_section'] = ""
@@ -643,15 +712,29 @@ def generate_scRNA_report(adata, output_path="scRNA_analysis_report.html",
         status_class = "status-badge status-success" if step_status else "status-badge status-danger"
         status_text = "Completed" if step_status else "Not Completed"
         
-        step_params = status_args.get(step_key, {})
+        step_params = status_args.get(step_key, {}) or {}
+
+        def _fmt_param(_v):
+            # [fix_lazy_report_param_fmt]
+            if isinstance(_v, (list, tuple)):
+                _n = len(_v)
+                if all(isinstance(_x, str) for _x in _v):
+                    return f"{_n} genes"
+                return f"{_n} items"
+            if isinstance(_v, float):
+                return f"{_v:g}"
+            _s = str(_v)
+            return _s if len(_s) <= 40 else _s[:37] + "..."
+
         params_text = ""
         if step_params:
-            params_list = [f"{k}: {v}" for k, v in list(step_params.items())[:2]]
+            params_list = [f"{k}: {_fmt_param(v)}"
+                           for k, v in list(step_params.items())[:3]]
             params_text = "; ".join(params_list)
-            if len(step_params) > 2:
-                params_text += f" (+{len(step_params)-2})"
+            if len(step_params) > 3:
+                params_text += f" (+{len(step_params)-3} more)"
         else:
-            params_text = "Default"
+            params_text = "not recorded"
         
         pipeline_rows.append(f'''
             <tr>

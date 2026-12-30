@@ -1,8 +1,10 @@
 from __future__ import division
+import scipy as s
 import numpy as np
 
 from .basic_nodes import *
-from ..distributions import *
+from ...core.distributions import *
+
 
 """
 This module is used to define nodes that are inferred using the variational bayes framework.

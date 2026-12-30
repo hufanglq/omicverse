@@ -1,3 +1,6 @@
+
+# --- vendored copy metadata (added by omicverse vendor-sync) -------------
+__vendored_from__ = "github:QuKunLab/Spatrio@HEAD"
 from .helper import load_data, process_input
 from .spatrio import ot_alignment, assign_coord
 from .visualization import spatial_plot

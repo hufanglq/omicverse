@@ -1,4 +1,5 @@
 import numpy as np
+import scipy as s
 from .basic_distributions import Distribution
 
 from ... import config

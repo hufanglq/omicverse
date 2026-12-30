@@ -26,6 +26,14 @@ from datetime import datetime
 from .._monitor import monitor
 from ..report._provenance import tracked, note, pick_color_key
 
+import inspect
+
+def filter_kwargs(func, kwargs: dict) -> dict:
+    params = inspect.signature(func).parameters
+    # 目标函数若自带 **kwargs，则全部透传
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
 
 # Helper functions for Rust anndata compatibility
 def _safe_copy(arr):
@@ -2238,7 +2246,7 @@ def louvain(
     else:
         print(f"{EMOJI['gpu']} Using RAPIDS GPU to calculate Louvain...")
         import rapids_singlecell as rsc
-        rsc.tl.louvain(adata, **kwargs)
+        rsc.tl.louvain(adata, **filter_kwargs(rsc.tl.louvain, kwargs))
         add_reference(adata, 'louvain', 'Louvain clustering with RAPIDS')
         note(backend=f"omicverse({settings.mode}) · rapids")
     note(viz=[
@@ -2577,7 +2585,7 @@ def tsne(
     else:
         print(f"{EMOJI['gpu']} Using RAPIDS GPU to calculate t-SNE...")
         import rapids_singlecell as rsc
-        rsc.tl.tsne(adata, **kwargs)
+        rsc.tl.tsne(adata, **filter_kwargs(rsc.tl.tsne, kwargs))
         add_reference(adata, 'tsne', 't-SNE with RAPIDS')
         note(backend=f"omicverse({settings.mode}) · rapids")
     note(viz=[{"function": "ov.pl.embedding",

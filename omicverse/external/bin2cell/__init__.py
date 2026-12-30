@@ -1,4 +1,5 @@
 """Join subcellular Visium HD bins into cells"""
-__version__ = "0.3.3"
+__version__ = "0.3.5"
 
 from .bin2cell import *
+from ._cellseg_compat import cellseg  # vendored: restore omicverse-owned cellseg

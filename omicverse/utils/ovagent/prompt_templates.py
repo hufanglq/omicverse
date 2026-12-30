@@ -209,6 +209,11 @@ GUIDELINES = (
     "matplotlib, seaborn, scipy, sklearn\n"
     "- All OmicVerse functions are called via ov.* (e.g. ov.pp.preprocess, "
     "ov.pp.scale)\n"
+    "- Plotting return values: ov.pl.embedding / ov.pl.umap / ov.pl.tsne / "
+    "ov.pl.pca return ONE matplotlib Axes (a list of Axes when color is a list) - "
+    "assign ax = ov.pl.umap(...) and never unpack fig, ax = ov.pl.umap(...); "
+    "most other ov.pl.* helpers (ccc_*, branch_streamplot, trajectory_*, "
+    "boxplot, upset, stacking_vol, perturb_*) return (fig, ax)\n"
     "- When saving files, use the output directory or current working directory"
 )
 

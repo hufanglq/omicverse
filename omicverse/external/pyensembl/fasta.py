@@ -19,17 +19,37 @@ Ensembl FTP server that no proper FASTA parser lets you skip over.
 """
 
 
+from contextlib import nullcontext
 from gzip import GzipFile
 import logging
+from os.path import basename
+import re
 
+from .common import read_progress
 
 logger = logging.getLogger(__name__)
+
+# GENCODE protein headers begin with protein|transcript and transcript
+# headers with transcript|gene. Other databases use pipes inside the ID.
+_GENCODE_HEADER = re.compile(
+    rb"^ENS(?:MUS)?(?:P[A-Z]*\d+[^|]*\|ENS(?:MUS)?T|T[A-Z]*\d+[^|]*\|ENS(?:MUS)?G)"
+    rb"[A-Z]*\d+"
+)
 
 
 def _parse_header_id(line):
     """
     Pull the transcript or protein identifier from the header line
-    which starts with '>'
+    which starts with '>'.
+
+    The full versioned form (e.g. ``ENSP00000123456.3``) is returned when
+    the header carries a version, preserving it as the authoritative
+    identity of the sequence. Lookups match bare and versioned IDs against
+    it (see :meth:`pyensembl.SequenceData.stored_id`).
+
+    Non-ENS IDs (e.g. TAIR ``AT1G01010.1``, where ``.1`` is an isoform
+    suffix rather than a version) are returned verbatim — this function
+    does no surgery on them.
     """
     if type(line) is not bytes:
         raise TypeError(
@@ -39,54 +59,48 @@ def _parse_header_id(line):
     if len(line) <= 1:
         raise ValueError("No identifier on FASTA line")
 
-    # split line at first space to get the unique identifier for
-    # this sequence
-    space_index = line.find(b" ")
-    if space_index >= 0:
-        identifier = line[1:space_index]
-    else:
-        identifier = line[1:]
-
-    # annoyingly Ensembl83 reformatted the transcript IDs of its
-    # cDNA FASTA to include sequence version numbers
-    # .e.g.
-    # "ENST00000448914.1" instead of "ENST00000448914"
-    # So now we have to parse out the identifier
-
-    # only split name of ENSEMBL naming. In other database, such as TAIR,
-    # the '.1' notation is the isoform not the version.
-    if identifier.startswith(b"ENS"):
-        dot_index = identifier.find(b".")
-        if dot_index >= 0:
-            identifier = identifier[:dot_index]
-
+    identifier = line[1:].partition(b" ")[0].partition(b"\t")[0]
+    if identifier.startswith(b"|") or (b"|" in identifier and _GENCODE_HEADER.match(identifier)):
+        identifier = identifier.partition(b"|")[0]
     return identifier.decode("ascii")
 
 
-class FastaParser(object):
+class FastaParser:
     """
     FastaParser object consumes lines of a FASTA file incrementally
     while building up a dictionary mapping sequence identifiers to sequences.
     """
 
-    def __init__(self):
-        self.current_id = None
-        self.current_lines = []
-
-    def read_file(self, fasta_path):
+    def read_file(self, fasta_path, show_progress=False):
         """
-        Read the contents of a FASTA file into a dictionary
+        Read records into a dictionary, rejecting conflicting sequences for an ID.
         """
         fasta_dictionary = {}
-        for identifier, sequence in self.iterate_over_file(fasta_path):
-            fasta_dictionary[identifier] = sequence
+        for identifier, sequence in self.iterate_over_file(fasta_path, show_progress):
+            if fasta_dictionary.setdefault(identifier, sequence) != sequence:
+                raise ValueError(
+                    f"Conflicting sequences for identifier {identifier!r} in {fasta_path}"
+                )
         return fasta_dictionary
 
-    def iterate_over_file(self, fasta_path):
+    def iterate_over_file(self, fasta_path, show_progress=False):
         """
         Generator that yields identifiers paired with sequences.
         """
-        with self._open(fasta_path) as f:
+        current_id = None
+        current_lines = []
+
+        def current_entry():
+            if current_id:
+                if current_lines:
+                    return current_id, b"".join(current_lines).decode("ascii")
+                logger.warning("No sequence data for '%s'", current_id)
+            return None
+
+        description = "Reading " + basename(fasta_path)
+        with open(fasta_path, "rb") as raw, read_progress(
+            raw, description, show_progress
+        ) as report_progress, self._open(fasta_path, raw) as f:
             for line in f:
                 line = line.rstrip()
 
@@ -97,54 +111,36 @@ class FastaParser(object):
                 first_char = line[0:1]
 
                 if first_char == b">":
-                    id_and_seq = self._read_header(line)
+                    report_progress()
+                    id_and_seq = current_entry()
                     if id_and_seq is not None:
                         yield id_and_seq
+                    current_id = _parse_header_id(line)
+                    if not current_id:
+                        logger.warning("Unable to parse ID from header line: %s", line)
+                    current_lines = []
 
                 elif first_char == b";":
                     # semicolon are comment characters
                     continue
                 else:
-                    self.current_lines.append(line)
+                    current_lines.append(line)
         # the last sequence is still in the lines buffer after we're done with
         # the file so make sure to yield it
-        id_and_seq = self._current_entry()
+        id_and_seq = current_entry()
         if id_and_seq is not None:
             yield id_and_seq
 
-    def _open(self, fasta_path):
+    def _open(self, fasta_path, raw):
         """
-        Open either a text file or compressed gzip file as a stream of bytes.
+        Read an open text or gzip-compressed file as a stream of bytes.
         """
         if fasta_path.endswith("gz") or fasta_path.endswith("gzip"):
-            return GzipFile(fasta_path, "rb")
-        else:
-            return open(fasta_path, "rb")
-
-    def _current_entry(self):
-        # when we hit a new entry, if this isn't the first
-        # entry of the file then put the last one in the dictionary
-        if self.current_id:
-            if len(self.current_lines) == 0:
-                logger.warn("No sequence data for '%s'", self.current_id)
-            else:
-                sequence = b"".join(self.current_lines)
-                sequence = sequence.decode("ascii")
-                return self.current_id, sequence
-
-    def _read_header(self, line):
-        previous_entry = self._current_entry()
-
-        self.current_id = _parse_header_id(line)
-
-        if len(self.current_id) == 0:
-            logger.warn("Unable to parse ID from header line: %s", line)
-
-        self.current_lines = []
-        return previous_entry
+            return GzipFile(fileobj=raw, mode="rb")
+        return nullcontext(raw)
 
 
-def parse_fasta_dictionary(fasta_path):
+def parse_fasta_dictionary(fasta_path, show_progress=False):
     """
     Given a path to a FASTA (or compressed FASTA) file, returns a dictionary
     mapping its sequence identifiers to sequences.
@@ -154,7 +150,19 @@ def parse_fasta_dictionary(fasta_path):
     fasta_path : str
         Path to the FASTA file.
 
+    show_progress : bool, optional
+        Display a progress bar while reading.
+
     Returns dictionary from string identifiers to string sequences.
     """
     parser = FastaParser()
-    return parser.read_file(fasta_path)
+    return parser.read_file(fasta_path, show_progress=show_progress)
+
+
+def first_fasta_id(fasta_path):
+    """Identifier of the first record in a FASTA file, or None if it has none."""
+    with open(fasta_path, "rb") as raw, FastaParser()._open(fasta_path, raw) as f:
+        for line in f:
+            if line.startswith(b">"):
+                return _parse_header_id(line.rstrip())
+    return None

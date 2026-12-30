@@ -1,6 +1,6 @@
 """Discrete null distributions on the log1p expression grid (FastCCC ``distrib``).
 
-Port of ``fastccc/distrib.py`` (FastCCC 1.0.1, MIT, Hou, Ma & Zhou 2025).
+Port of ``fastccc/distrib.py`` (FastCCC 1.1.0, MIT, Hou, Ma & Zhou 2025).
 Every operation keeps the original numerical recipe -- same grid, same
 FFT convolutions, same normal (CLT) shortcuts, same trimming -- so p-values
 match the reference implementation to floating-point precision.
@@ -16,6 +16,7 @@ from functools import lru_cache
 
 import numpy as np
 from scipy.signal import fftconvolve
+from scipy.special import betainc
 from scipy.stats import norm
 
 PRECISION = 0.01
@@ -39,6 +40,13 @@ def _norm_cdf_func(loc, scale):
     return analytic_func
 
 
+def _norm_sf_func(loc, scale):
+    """Survival function: accurate in the far tail where ``1 - cdf`` rounds to 0."""
+    def analytic_func(x):
+        return norm.sf(x, loc, scale)
+    return analytic_func
+
+
 def _norm_minimum_cdf_func(locs, scales):
     def analytic_func(x):
         F = [norm.cdf(x, loc, scale) for loc, scale in zip(locs, scales)]
@@ -50,8 +58,8 @@ class Distribution:
     """Normal or grid-PMF distribution with FastCCC's algebra."""
 
     __slots__ = ("loc", "scale", "dtype", "is_align", "pmf_array", "is_normal_type", "is_analytic",
-                 "is_complex_analytic", "cdf_analytic_func", "min_cdf_non_zero", "min_cdf_one",
-                 "support_length", "cdf_array", "ligand", "receptor")
+                 "is_complex_analytic", "cdf_analytic_func", "sf_analytic_func", "min_cdf_non_zero",
+                 "min_cdf_one", "support_length", "cdf_array", "ligand", "receptor")
 
     def __init__(self, dtype="other", loc=None, scale=None, pmf_array=None, is_align=None):
         if dtype in ("normal", "gaussian"):
@@ -71,10 +79,12 @@ class Distribution:
         self.is_analytic = self.is_normal_type
         self.is_complex_analytic = False
         self.cdf_analytic_func = None
+        self.sf_analytic_func = None
         self.cdf_array = None
         self.ligand = self.receptor = None
         if self.is_normal_type:
             self.cdf_analytic_func = _norm_cdf_func(loc, scale)
+            self.sf_analytic_func = _norm_sf_func(loc, scale)
             self.min_cdf_non_zero = self.loc - 5 * self.scale
             self.min_cdf_one = self.loc + 5 * self.scale
             self.support_length = self.min_cdf_one - self.min_cdf_non_zero
@@ -217,26 +227,40 @@ def _pvalue_complex_analytic(value, dist: Distribution) -> float:
     if value <= lo * 2:
         return 1.0
     if value >= hi * 2:
+        # Beyond the discretised support: the sum of two independent normals is normal,
+        # so use its exact tail instead of returning 0 (FastCCC 1.1.0).
+        lig, rec = dist.ligand, dist.receptor
+        if None not in (lig.loc, lig.scale, rec.loc, rec.scale):
+            return float(norm.sf(value, lig.loc + rec.loc, np.sqrt(lig.scale ** 2 + rec.scale ** 2)))
         return 0.0
     if dist.ligand.support_length > dist.receptor.support_length:
         accurate, discrete = dist.ligand, dist.receptor
     else:
         accurate, discrete = dist.receptor, dist.ligand
     pmf, domain = _precise_pmf_array(discrete)
+    sf = getattr(accurate, "sf_analytic_func", None)
     p = 0.0
     for x, w in zip(domain, pmf):
-        p += w * (1 - accurate.cdf_analytic_func(value - x))
+        p += w * (sf(value - x) if sf is not None else 1 - accurate.cdf_analytic_func(value - x))
     return p
 
 
 def pvalue_from_distribution(value, dist: Distribution) -> float:
-    """Upper-tail probability ``P(S >= value)`` under the null law ``dist``."""
+    """Upper-tail probability ``P(S >= value)`` under the null law ``dist``.
+
+    The tail is summed directly rather than taken as ``1 - cdf``, which rounds to 0 or to
+    a noise-sized number once the tail is below ~1e-16 and can even turn negative after an
+    FFT convolution (FastCCC 1.1.0). The result is clamped to [0, 1].
+    """
     if dist.is_analytic:
-        return 1 - dist.cdf_analytic_func(value)
-    if dist.is_complex_analytic:
-        return _pvalue_complex_analytic(value, dist)
-    y = dist.get_pmf_array()
-    return 1 - np.sum(y[:int(np.ceil(value / PRECISION))])
+        sf = getattr(dist, "sf_analytic_func", None)
+        p = sf(value) if sf is not None else 1 - dist.cdf_analytic_func(value)
+    elif dist.is_complex_analytic:
+        p = _pvalue_complex_analytic(value, dist)
+    else:
+        y = dist.get_pmf_array()
+        p = np.sum(y[max(0, int(np.ceil(value / PRECISION))):])
+    return float(min(1.0, max(0.0, float(p))))
 
 
 # --------------------------------------------------------------------------- order statistics
@@ -275,9 +299,24 @@ def _padded_fxi_cdf(n: int, i: int) -> np.ndarray:
     return np.concatenate([[0.0], _fxi_cdf(n, i)])
 
 
-def quantile_pmf_for_n_iid(dist: Distribution, n: int, quantile: float, sections=None) -> np.ndarray:
-    """PMF of the ``quantile`` order statistic of ``n`` i.i.d. draws from ``dist``."""
+def quantile_pmf_for_n_iid(dist: Distribution, n: int, quantile: float, sections=None,
+                           method: str = "closed") -> np.ndarray:
+    """PMF of the ``quantile`` order statistic of ``n`` i.i.d. draws from ``dist``.
+
+    For a discrete variable ties are common, so the continuous density formula does not
+    apply; the exact result only involves the cdf:
+    ``P(X_(k) <= x) = I_{F(x)}(k, n - k + 1)``. ``method="closed"`` (FastCCC 1.1.0)
+    evaluates that closed form with the regularised incomplete beta function: exact for
+    any ``n`` and about ten times faster than the tabulated route, which discretises the
+    Beta cdf on 100,000 points and drifts by a few percent for cell types of 50,000 cells
+    and more. ``method="grid"`` keeps the tabulated 1.0.x route.
+    """
     i = max(int(quantile * (n - 1) + 1), 1)
+    if method == "closed":
+        F = np.minimum(np.cumsum(dist.pmf), 1.0)
+        return np.clip(np.diff(betainc(i, n - i + 1, F), prepend=0.0), a_min=0, a_max=None)
+    if method != "grid":
+        raise ValueError("quantile method must be 'closed' or 'grid'.")
     if sections is None:
         sections = quantile_sections(dist)
     cdf = _padded_fxi_cdf(n, i)[sections]

@@ -10,32 +10,76 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
-from collections import OrderedDict
-from sys import intern
+"""Parse and expand GTF semicolon-delimited attribute fields into columns."""
 
-logging.basicConfig(level=logging.INFO)
+import logging
+import re
+from collections import OrderedDict
+
 logger = logging.getLogger(__name__)
 
+# Quoted values may contain semicolons. Keep this compatible with both Python's
+# re module so the low-level split column agrees with
+# attribute expansion. Unquoted values and single quotes are accepted as well.
+ATTRIBUTE_PATTERN = r"""[^\s;]+[ \t]+(?:"[^"]*"|'[^']*'|[^;]+)"""
+# Capture double-quoted values without their delimiters. Other values retain
+# their original quoting for custom quote_char and pre-split input support.
+_ATTRIBUTE_PAIRS = re.compile(r"""([^\s;]+)[ \t]+(?:"([^"]*)"|('[^']*'|[^;]+))""")
+
+
+def _attribute_tokens(field):
+    if isinstance(field, str):
+        return _ATTRIBUTE_PAIRS.findall(field)
+    if field is None:
+        return ()
+    # Already separated pairs retain their permissive split behavior.
+    return (
+        (parts[0], "", parts[1])
+        for token in field
+        if len(parts := token.strip().split(None, 1)) == 2
+    )
+
+
+def _unquote_other(other, quote_char):
+    value = other.strip()
+    if not value:
+        return None
+    if len(value) >= 2 and value[0] in ('"', quote_char) and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def iter_attribute_pairs(field, quote_char="'"):
+    """Yield ordered (name, value) pairs from one GTF attribute field.
+
+    Accept a raw field, a sequence of pre-split entries, or None. Preserve
+    repeated names, empty quoted values, and punctuation inside quotes.
+    Double quotes and the optional additional quote character are stripped.
+    """
+    for name, double_quoted, other in _attribute_tokens(field):
+        value = _unquote_other(other, quote_char) if other else double_quoted
+        if value is not None:
+            yield name, value
 
 
 def expand_attribute_strings(
-        attribute_strings,
-        quote_char="'",
-        missing_value="",
-        usecols=None):
+    attribute_strings, quote_char="'", missing_value="", usecols=None, *, progress_callback=None
+):
     """
     The last column of GTF has a variable number of key value pairs
     of the format: "key1 value1; key2 value2;"
     Parse these into a dictionary mapping each key onto a list of values,
-    where the value is None for any row where the key was missing.
+    using missing_value for any row where the key was missing.
 
     Parameters
     ----------
-    attribute_strings : list of str
+    attribute_strings : sequence of str or sequences of str
+        Raw attribute fields or already separated key/value pairs per row.
+        None represents a row with no attributes.
 
     quote_char : str
-        Quote character to remove from values
+        Additional surrounding quote character to remove from values.
+        Standard double quotes are always recognized.
 
     missing_value : any
         If an attribute is missing from a row, give it this value.
@@ -44,82 +88,48 @@ def expand_attribute_strings(
         If not None, then only expand columns included in this set,
         otherwise use all columns.
 
-    Returns OrderedDict of column->value list mappings, in the order they
-    appeared in the attribute strings.
+    progress_callback : callable, optional
+        Called as ``callback("attributes", completed_rows, total_rows)`` at
+        the start, every 10,000 rows, and at completion. An empty input emits
+        one ``("attributes", 0, 0)`` event. Callback exceptions propagate.
+
+    Returns
+    -------
+    collections.OrderedDict
+        Column-to-value-list mappings, in the order the columns appeared in
+        the attribute strings.
     """
     n = len(attribute_strings)
 
     extra_columns = {}
-    column_order = []
 
-    #
-    # SOME NOTES ABOUT THE BIZARRE STRING INTERNING GOING ON BELOW
-    #
-    # While parsing millions of repeated strings (e.g. "gene_id" and "TP53"),
-    # we can save a lot of memory by making sure there's only one string
-    # object per unique string. The canonical way to do this is using
-    # the 'intern' function. One problem is that Py2 won't let you intern
-    # unicode objects, so to get around this we call intern(str(...)).
-    #
-    # It also turns out to be faster to check interned strings ourselves
-    # using a local dictionary, hence the two dictionaries below
-    # and pair of try/except blocks in the loop.
-    column_interned_strings = {}
+    if progress_callback is not None:
+        progress_callback("attributes", 0, n)
 
-    for (i, kv_strings) in enumerate(attribute_strings):
-        if type(kv_strings) is str:
-            kv_strings = kv_strings.split(";")
-        for kv in kv_strings:
-            # We're slicing the first two elements out of split() because
-            # Ensembl release 79 added values like:
-            #   transcript_support_level "1 (assigned to previous version 5)";
-            # ...which gets mangled by splitting on spaces.
-            parts = kv.strip().split(" ", 2)[:2]
-
-            if len(parts) != 2:
-                continue
-
-            column_name, value = parts
-
-            try:
-                column_name = column_interned_strings[column_name]
-            except KeyError:
-                column_name = intern(str(column_name))
-                column_interned_strings[column_name] = column_name
-
+    for i, kv_strings in enumerate(attribute_strings):
+        for column_name, double_quoted, other in _attribute_tokens(kv_strings):
             if usecols is not None and column_name not in usecols:
                 continue
+            value = _unquote_other(other, quote_char) if other else double_quoted
+            if value is None:
+                continue
 
-            # Smart quote removal: detect and remove both single and double quotes
-            # Different GTF sources use different quote styles:
-            # - Older Ensembl releases or human GTFs may use double quotes
-            # - Newer releases or mouse GTFs may use single quotes
-            if len(value) >= 2:
-                if (value[0] == '"' and value[-1] == '"') or \
-                   (value[0] == "'" and value[-1] == "'"):
-                    value = value[1:-1]
-                elif value[0] == quote_char:
-                    # Fallback to original logic for backwards compatibility
-                    value = value.replace(quote_char, "")
-                
-            try:
-                column = extra_columns[column_name]
-                # if an attribute is used repeatedly then
-                # keep track of all its values in a list
-                old_value = column[i]
-                if old_value is missing_value:
-                    column[i] = value
-                else:
-                    column[i] = "%s,%s" % (old_value, value)
-            except KeyError:
+            column = extra_columns.get(column_name)
+            if column is None:
                 column = [missing_value] * n
-                column[i] = value
                 extra_columns[column_name] = column
-                column_order.append(column_name)
+                column[i] = value
+            elif column[i] is missing_value:
+                column[i] = value
+            else:
+                # Preserve repeated attributes and the missing-value identity
+                # convention, including repeated empty quoted values.
+                column[i] = "%s,%s" % (column[i], value)
 
+        if progress_callback is not None:
+            completed = i + 1
+            if completed % 10_000 == 0 or completed == n:
+                progress_callback("attributes", completed, n)
 
-
-    logging.info("Extracted GTF attributes: %s" % column_order)
-    return OrderedDict(
-        (column_name, extra_columns[column_name])
-        for column_name in column_order)
+    logger.info("Extracted GTF attributes: %s", list(extra_columns))
+    return OrderedDict(extra_columns)

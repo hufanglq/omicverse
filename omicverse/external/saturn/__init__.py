@@ -32,6 +32,9 @@ AnnData with the SATURN embedding in ``.obsm['X_saturn']`` and ``species`` in
 ``.obs``.
 """
 
+# --- vendored copy metadata (added by omicverse vendor-sync) -------------
+__vendored_from__ = "github:snap-stanford/SATURN@HEAD"
+
 from ._run import run_saturn
 
 __all__ = ["run_saturn"]

@@ -1,9 +1,10 @@
 import numpy as np
+import scipy as s
 from .basic_distributions import Distribution
 from .bernoulli import Bernoulli
 from .univariate_gaussian import UnivariateGaussian
 
-from ..utils import *
+from ...core.utils import *
 
 
 class BernoulliGaussian(Distribution):

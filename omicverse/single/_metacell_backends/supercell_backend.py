@@ -24,7 +24,7 @@ class SuperCellBackend(MetaCellBackend):
         use_rep: str = "X_pca",
         n_metacells: Optional[int] = None,
         k_knn: int = 5,
-        metric: str = "cosine",
+        metric: str = "euclidean",
         walktrap_steps: int = 4,
         random_state: int = 0,
         **kwargs,

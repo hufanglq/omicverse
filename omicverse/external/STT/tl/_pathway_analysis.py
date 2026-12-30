@@ -70,7 +70,7 @@ def compute_pathway(adata,adata_aggr,pathway,gene_num = 3,n_components=10):
     idx = 0
     vj_graph_array = np.zeros((len(key_gene_list), adata_aggr.n_obs**2))
     for (key, gene_select, gene_pathway) in key_gene_list:
-        adata_aggr_select = adata_aggr[:,gene_pathway]
+        adata_aggr_select = adata_aggr[:,gene_pathway].copy()
         scv.tl.velocity_graph(adata_aggr_select, vkey = 'vj', xkey = 'Ms', n_jobs = -1)
         adata_aggr.uns['vj_graph_'+key] = adata_aggr_select.uns['vj_graph']
         vj_graph_array[idx,] = adata_aggr_select.uns['vj_graph'].toarray().reshape(-1) 

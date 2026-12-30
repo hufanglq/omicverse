@@ -8,7 +8,6 @@ from pyro.distributions.transforms import SoftplusTransform
 from pyro.infer.autoguide import AutoHierarchicalNormalMessenger
 from pyro.infer.autoguide.initialization import init_to_feasible, init_to_mean
 from pyro.infer.autoguide.utils import (
-    deep_getattr,
     deep_setattr,
     helpful_support_errors,
 )
@@ -16,6 +15,10 @@ from pyro.nn.module import PyroModule, PyroParam, to_pyro_module_
 from torch.distributions import biject_to, constraints
 
 from ..nn import FCLayers
+
+from operator import attrgetter
+def deep_getattr(locs, name):
+    return attrgetter(name)(locs)
 
 
 def log_sum_exp(value, dim=None, keepdim=False):

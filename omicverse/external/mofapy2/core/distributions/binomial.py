@@ -1,8 +1,11 @@
 import numpy as np
+import scipy as s
 import scipy.special as special
+import scipy.stats as stats
 from .basic_distributions import Distribution
 
-from ..utils import *
+from ...core.utils import *
+
 
 class Binomial(Distribution):
     """

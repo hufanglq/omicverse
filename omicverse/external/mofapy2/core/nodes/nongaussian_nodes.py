@@ -12,6 +12,7 @@ PseudoY: general class for pseudodata
 """
 
 from __future__ import division
+import scipy as s
 import numpy.ma as ma
 import numpy as np
 
@@ -23,8 +24,8 @@ from .basic_nodes import *
 from .Y_nodes import Y_Node
 from .Tau_nodes import TauD_Node
 
-from .. import gpu_utils
-from ..utils import sigmoid, lambdafn
+from ...core import gpu_utils
+from ...core.utils import lambdafn
 
 
 ##############################
@@ -165,7 +166,7 @@ class Tau_Seeger(Constant_Node):
 
 
 class Poisson_PseudoY(PseudoY_Seeger):
-    """
+    r"""
     Class for a Poisson pseudodata node.
     Likelihood:
         p(y|x) \prop gamma(x) * e^{-gamma(x)}  (1)

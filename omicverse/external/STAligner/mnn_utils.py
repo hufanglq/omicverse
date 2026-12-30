@@ -2,10 +2,10 @@ import numpy as np
 import pandas as pd
 
 from sklearn.neighbors import NearestNeighbors
-
+from annoy import AnnoyIndex
 import itertools
 import networkx as nx
-
+import hnswlib
 
 # Modified from https://github.com/lkmklsmn/insct
 def create_dictionary_mnn(adata, use_rep, batch_name, k = 50, save_on_disk = True, approx = True, verbose = 1, iter_comb = None):
@@ -29,10 +29,7 @@ def create_dictionary_mnn(adata, use_rep, batch_name, k = 50, save_on_disk = Tru
     for comb in iter_comb:
         i = comb[0]
         j = comb[1]
-        key_name1 = (
-            f"{batch_name_df.loc[comb[0]].values[0]}_"
-            f"{batch_name_df.loc[comb[1]].values[0]}"
-        )
+        key_name1 = batch_name_df.loc[comb[0]].values[0] + "_" + batch_name_df.loc[comb[1]].values[0]
         mnns[key_name1] = {} # for multiple-slice setting, the key_names1 can avoid the mnns replaced by previous slice-pair
         if(verbose > 0):
             print('Processing datasets {}'.format((i, j)))
@@ -49,13 +46,16 @@ def create_dictionary_mnn(adata, use_rep, batch_name, k = 50, save_on_disk = Tru
 
         G = nx.Graph()
         G.add_edges_from(match)
-        # Preserve the upstream graph traversal: the trainer takes the first
-        # candidate and assigns negative draws in this same anchor order.
         node_names = np.array(G.nodes)
-        adjacency = nx.adjacency_matrix(G)
-        neighbors = np.split(adjacency.indices, adjacency.indptr[1:-1])
-        for anchor, indices in zip(node_names, neighbors):
-            mnns[key_name1][anchor] = list(node_names[indices])
+        anchors = list(node_names)
+        adj = nx.adjacency_matrix(G)
+        tmp = np.split(adj.indices, adj.indptr[1:-1])
+
+        for i in range(0, len(anchors)):
+            key = anchors[i]
+            i = tmp[i]
+            names = list(node_names[i])
+            mnns[key_name1][key]= names
     return(mnns)
 
 def validate_sparse_labels(Y):
@@ -80,7 +80,6 @@ def consecutive_indexed(Y):
 
 
 def nn_approx(ds1, ds2, names1, names2, knn=50):
-    import hnswlib
     dim = ds2.shape[1]
     num_elements = ds2.shape[0]
     p = hnswlib.Index(space='l2', dim=dim)
@@ -97,7 +96,7 @@ def nn_approx(ds1, ds2, names1, names2, knn=50):
 
 def nn(ds1, ds2, names1, names2, knn=50, metric_p=2):
     # Find nearest neighbors of first dataset.
-    nn_ = NearestNeighbors(n_neighbors=knn, p=metric_p)
+    nn_ = NearestNeighbors(knn, p=metric_p)
     nn_.fit(ds2)
     ind = nn_.kneighbors(ds1, return_distance=False)
 
@@ -112,7 +111,6 @@ def nn(ds1, ds2, names1, names2, knn=50, metric_p=2):
 def nn_annoy(ds1, ds2, names1, names2, knn = 20, metric='euclidean', n_trees = 50, save_on_disk = True):
     """ Assumes that Y is zero-indexed. """
     # Build index.
-    from annoy import AnnoyIndex
     a = AnnoyIndex(ds2.shape[1], metric=metric)
     if(save_on_disk):
         a.on_disk_build('annoy.index')

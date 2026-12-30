@@ -14,7 +14,7 @@ import math
 import torch
 import torch.optim as optim
 import torch.optim.lr_scheduler as lr_scheduler
-
+from torch.utils.tensorboard import SummaryWriter
 import time
 import platform
 
@@ -89,16 +89,14 @@ def splitDataSet(adata,label_name='Celltype', tr_ratio= 0.7):
 def get_gmt(gmt):
     import pathlib
     root = pathlib.Path(__file__).parent
-    if 'GO_bp.gmt' not in os.listdir("genesets"):
-        return "Error"
     gmt_files = {
-        "human_gobp": ["genesets/GO_bp.gmt"],
-        "human_immune": ["genesets/immune.gmt"],
-        "human_reactome": ["genesets/reactome.gmt"],
-        "human_tf": ["genesets/TF.gmt"],
-        "mouse_gobp": ["genesets/m_GO_bp.gmt"],
-        "mouse_reactome": ["genesets/m_reactome.gmt"],
-        "mouse_tf": ["genesets/m_TF.gmt"]
+        "human_gobp": [root / "resources/GO_bp.gmt"],
+        "human_immune": [root / "resources/immune.gmt"],
+        "human_reactome": [root / "resources/reactome.gmt"],
+        "human_tf": [root / "resources/TF.gmt"],
+        "mouse_gobp": [root / "resources/m_GO_bp.gmt"],
+        "mouse_reactome": [root / "resources/m_reactome.gmt"],
+        "mouse_tf": [root / "resources/m_TF.gmt"]
     }
     return gmt_files[gmt][0]
 
@@ -217,13 +215,9 @@ def evaluate(model, data_loader, device, epoch):
                                                                                accu_num.item() / sample_num)
     return accu_loss.item() / (step + 1), accu_num.item() / sample_num
 
-def fit_model(adata, gmt_path, project = None, pre_weights='', 
-              label_name='Celltype',max_g=300,max_gs=300, mask_ratio = 0.015,
-              n_unannotated = 1,batch_size=8, embed_dim=48,
-              depth=2,num_heads=4,lr=0.001, epochs= 10, lrf=0.01):
+def fit_model(adata, gmt_path, project = None, pre_weights='', label_name='Celltype',max_g=300,max_gs=300, mask_ratio = 0.015,n_unannotated = 1,batch_size=8, embed_dim=48,depth=2,num_heads=4,lr=0.001, epochs= 10, lrf=0.01):
     GLOBAL_SEED = 1
     set_seed(GLOBAL_SEED)
-    from torch.utils.tensorboard import SummaryWriter
     device = 'cuda:0'
     device = torch.device(device if torch.cuda.is_available() else "cpu")
     print(device)
@@ -309,9 +303,7 @@ def fit_model(adata, gmt_path, project = None, pre_weights='',
         else:
             torch.save(model.state_dict(), "/%s"%project_path+"/model-{}.pth".format(epoch))
     print('Training finished!')
-    return model
-
-
 
 #train(adata, gmt_path, pre_weights, batch_size=8, epochs=20)
+
 

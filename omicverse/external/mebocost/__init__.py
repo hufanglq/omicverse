@@ -1,3 +1,6 @@
+
+# --- vendored copy metadata (added by omicverse vendor-sync) -------------
+__vendored_from__ = "github:kaifuchenlab/MEBOCOST@HEAD"
 # -*- coding: utf-8 -*-
 """
 Vendored MEBOCOST -- metabolite-mediated cell-cell communication inference.

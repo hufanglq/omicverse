@@ -1,11 +1,15 @@
 from __future__ import division
+import numpy.ma as ma
 import numpy as np
+import scipy as s
+import math
 
-from ..utils import dotd
-from .. import gpu_utils
+from ...core.utils import dotd
+from ...core import gpu_utils
 
 # Import manually defined functions
 from .variational_nodes import Constant_Variational_Node
+
 
 class Y_Node(Constant_Variational_Node):
     def __init__(self, dim, value, groups):

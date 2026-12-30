@@ -1,15 +1,16 @@
+import warnings
+from importlib import resources
 import numpy as np
 import pandas as pd
-import scanpy as sc
-from typing import Union, Sequence
-from importlib import resources
+from anndata import AnnData
+from typing import Optional, Union, Sequence
 
-def get_top_nmf_genes(adata: sc.AnnData,
+def get_top_nmf_genes(adata: AnnData,
                       gems: Union[str, Sequence[str]],
                       n_genes: int,
                       gene_type: str = 'all',
                       model_organism: str = 'human'):
-    tf_path = resources.files("omicverse.datasets").joinpath(f"data_files/TF/allTFs_{model_organism}.txt").__fspath__()
+
     gene_types = ['all', 'tf']
 
     if gene_type not in gene_types:
@@ -22,7 +23,7 @@ def get_top_nmf_genes(adata: sc.AnnData,
     
     # Load the TFs if we need to
     if gene_type == 'tf':
-        tfs_list = pd.read_csv(tf_path, header=None)[0].tolist()
+        tfs_list = pd.read_csv(resources.files("omicverse.datasets").joinpath(f"data_files/TF/allTFs_{model_organism}.txt").__fspath__(), header=None)[0].tolist()
 
     n_gems = adata.uns['nmf_info']['n_gems']
     nmf_vars = np.array(adata.uns['nmf_info']['vars'], dtype=object)
@@ -69,12 +70,11 @@ def get_top_nmf_genes(adata: sc.AnnData,
                                           'Weight': gem_weights})
     return top_nmf_genes_df
 
-def get_top_pyliger_genes(adata: sc.AnnData,
+def get_top_pyliger_genes(adata: AnnData,
                         gems: Union[str, Sequence[str]],
                         n_genes: int,
                         gene_type: str = 'all',
                         model_organism: str = 'human'):
-    tf_path = resources.files("omicverse.datasets").joinpath(f"data_files/TF/allTFs_{model_organism}.txt").__fspath__()
 
     gene_types = ['all', 'tf']
 
@@ -88,9 +88,9 @@ def get_top_pyliger_genes(adata: sc.AnnData,
 
     # Load the TFs if we need to
     if gene_type == 'tf':
-        tfs_list = pd.read_csv(tf_path, header=None)[0].tolist()
+        tfs_list = pd.read_csv(resources.files("omicverse.datasets").joinpath(f"data_files/TF/allTFs_{model_organism}.txt").__fspath__(), header=None)[0].tolist()
 
-    pyliger_conds = [key for key in adata.uns['pyliger_info'].keys() if key not in ['n_vars', 'vars','n_gems']]
+    pyliger_conds = [key for key in adata.uns['pyliger_info'].keys() if key not in ['n_vars', 'vars', 'n_gems']]
 
     n_gems = adata.uns['pyliger_info']['n_gems']
     pyliger_vars = np.array(adata.uns['pyliger_info']['vars'], dtype=object)
@@ -147,13 +147,12 @@ def get_top_pyliger_genes(adata: sc.AnnData,
                                           'Weight': gem_weights})
     return top_pyliger_genes_df
 
-def get_top_nsf_genes(adata: sc.AnnData,
+def get_top_nsf_genes(adata: AnnData,
                       gems: Union[str, Sequence[str]],
                       n_genes: int,
                       gene_type: str = 'all',
                       model_organism: str = 'human'):
-    tf_path = resources.files("omicverse.datasets").joinpath(f"data_files/TF/allTFs_{model_organism}.txt").__fspath__()
-    
+
     gene_types = ['all', 'tf']
 
     if gene_type not in gene_types:
@@ -166,7 +165,7 @@ def get_top_nsf_genes(adata: sc.AnnData,
     
     # Load the TFs if we need to
     if gene_type == 'tf':
-        tfs_list = pd.read_csv(tf_path, header=None)[0].tolist()
+        tfs_list = pd.read_csv(resources.files("omicverse.datasets").joinpath(f"data_files/TF/allTFs_{model_organism}.txt").__fspath__(), header=None)[0].tolist()
 
     n_gems = adata.uns['nsf_info']['n_gems']
     nsf_vars = np.array(adata.uns['nsf_info']['vars'], dtype=object)
@@ -213,9 +212,10 @@ def get_top_nsf_genes(adata: sc.AnnData,
                                           'Weight': gem_weights})
     return top_nsf_genes_df
 
-def get_top_gem_genes(adata: sc.AnnData,
+def get_top_gem_genes(adata: AnnData,
                       gems: Union[str, Sequence[str]],
                       n_genes: int,
+                      gem_key: Optional[str] = None,
                       method: str = 'pyliger',
                       gene_type: str = 'all',
                       model_organism: str = 'human'):
@@ -235,6 +235,17 @@ def get_top_gem_genes(adata: sc.AnnData,
     if model_organism not in model_organisms:
         raise ValueError ("Invalid model organism. Please select one of: %s" % model_organisms)
     
+    # omicverse: upstream 0.5.5 forwards ``gem_key`` to the three helpers but none
+    # of them accept it (they read ``adata.uns['*_info']``), which raised
+    # TypeError on every call.  ``gem_key`` is kept for API compatibility only.
+    if gem_key is not None:
+        warnings.warn(
+            "get_top_gem_genes: 'gem_key' is unused by the GEM score helpers; "
+            "it is accepted for API compatibility only.",
+            FutureWarning,
+            stacklevel=2,
+        )
+
     if method == 'nmf':
           
           return get_top_nmf_genes(adata, gems, n_genes, gene_type, model_organism)

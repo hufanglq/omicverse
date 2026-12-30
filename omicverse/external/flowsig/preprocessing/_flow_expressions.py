@@ -1,56 +1,112 @@
-from typing import List, Tuple, Optional
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Optional, Literal, Any, Tuple
 import numpy as np
+from scipy.sparse import issparse
 import scanpy as sc
+from anndata import AnnData
 import pandas as pd
-import os
+from functools import lru_cache
+import pathlib
+from pathlib import Path
+import logging
+logger = logging.getLogger(__name__)
 
-def construct_gem_expressions(adata: sc.AnnData,
+@dataclass(frozen=True)
+class FlowSigConfig:
+    gem_expr_key: str = 'X_gem'
+    scale_gem_expr: bool = True
+    flowsig_network_key: str = 'flowsig_network'
+    flowsig_expr_key: str = 'X_flow'
+
+@lru_cache(maxsize=2)
+def _load_cellchat_tfs(model_organism: str) -> pd.DataFrame:
+    data_file = f"cellchat_interactions_tfs_{model_organism}.csv.gz"
+    return Path(__file__).parent / ".." / "data" / data_file
+
+def _safe_get(adata: AnnData, gene: str) -> Optional[np.ndarray]:
+    try:
+        return (adata[:, gene].X.toarray().ravel() if issparse(adata.X) else np.ravel(adata[:, gene].X))          
+    except KeyError:                        
+        return None
+
+def _dense_expr(adata: AnnData, genes: list[str]|str) -> np.ndarray:
+
+    if isinstance(genes, str):
+        return (adata[:, genes].X.toarray().ravel() if issparse(adata.X) else np.ravel(adata[:, genes].X))          
+    else:
+        return adata[:, genes].X.toarray()      
+    
+def _assemble_flows(
+        adata: AnnData,
+        adata_outflow: AnnData,
+        adata_inflow: AnnData,
+        adata_gem: AnnData,
+        *,
+        config: FlowSigConfig
+) -> None:
+    # horizontal concat (dense or sparse)
+    flow_expressions = np.hstack([
+        adata_outflow.X,
+        adata_inflow.X,
+        adata_gem.X
+    ])
+
+    flow_variables = (
+        adata_outflow.var_names.tolist()
+        + adata_inflow.var_names.tolist()
+        + adata_gem.var_names.tolist()
+    )
+
+    flow_var_info = pd.DataFrame({
+        'Type': pd.concat([adata_outflow.var['Type'], 
+                          adata_inflow.var['Type'],
+                            adata_gem.var['Type']]),
+        'Downstream_TF': pd.concat([adata_outflow.var['Downstream_TF'],
+                                    adata_inflow.var['Downstream_TF'],
+                                    adata_gem.var['Downstream_TF']]),
+        'Interaction': pd.concat([adata_outflow.var['Interaction'],
+                                    adata_inflow.var['Interaction'],
+                                    adata_gem.var['Interaction']]),
+    }, index=pd.Index(flow_variables))
+
+    adata.obsm[config.flowsig_expr_key] = flow_expressions
+    adata.uns[config.flowsig_network_key] = {'flow_var_info': flow_var_info}
+
+def construct_gem_expressions(adata: AnnData,
                             gem_expr_key: str = 'X_gem',
-                            scale_gem_expr: bool = True,
-                            layer_key: Optional[str] = None):
+                            scale_gem_expr: bool = False) -> Tuple[AnnData, list[str]]:
     
     gem_expressions = adata.obsm[gem_expr_key]
 
     # Scale so that the GEM memberships sum to 1 per cell
-    gem_sum = gem_expressions.sum(axis=0)
-    gem_expressions = gem_expressions / gem_sum
+    if scale_gem_expr:
+        gem_sum = gem_expressions.sum(axis=1)
+        gem_expressions = gem_expressions / gem_sum[:, None]
     
     num_gems = gem_expressions.shape[1]
     flow_gems = ['GEM-' + str(i + 1) for i in range(num_gems)]
 
-    adata_gem = sc.AnnData(X=gem_expressions)
+    adata_gem = AnnData(X=gem_expressions)
     adata_gem.var.index = pd.Index(flow_gems)
-    adata_gem.var['downstream_tfs'] = '' # For housekeeping for later
-    adata_gem.var['type'] = 'module' # Define variable types
-    adata_gem.var['interactions'] = '' # For housekeeping for later
-
-    if scale_gem_expr:
-
-        if layer_key is not None:
-
-            scale_factor = adata.layers[layer_key].copy().sum(1).mean()
-
-        else:
-            scale_factor = np.expm1(adata.X).sum(1).mean()
-
-        adata_gem.X *= scale_factor
-        sc.pp.log1p(adata_gem)
+    adata_gem.var['Downstream_TF'] = '' # For housekeeping for later
+    adata_gem.var['Type'] = 'module' # Define variable types
+    adata_gem.var['Interaction'] = '' # For housekeeping for later
 
     return adata_gem, flow_gems
 
-def construct_inflow_signals_cellchat(adata: sc.AnnData,
+def construct_inflow_signals_cellchat(adata: AnnData,
                                     cellchat_output_key: str, 
-                                    model_organism: str = 'human'):
-    
-    model_organisms = ['human', 'mouse']
+                                    model_organism: Literal['human', 'mouse'] = 'human',
+                                    tfs_to_use: Optional[list[str]] = None,
+                                    construction: Literal['v1', 'v2'] = 'v1') -> Tuple[AnnData, list[str]]:
 
-    if model_organism not in model_organisms:
-        raise ValueError ("Invalid model organism. Please select one of: %s" % model_organisms)
-    
-    data_dir = os.path.join(os.path.dirname(__file__), '..', 'data')
-    data_path = os.path.join(data_dir, 'cellchat_interactions_and_tfs_' + model_organism + '.csv')
+    vars_set = set(adata.var_names)  
 
-    cellchat_interactions_and_tfs = pd.read_csv(data_path, index_col=0)
+    cellchat_interactions_and_tfs = pd.read_csv(_load_cellchat_tfs(model_organism).resolve(), index_col=0)
+
+    if cellchat_output_key not in adata.uns:
+        raise KeyError(f"'{cellchat_output_key}' not found in adata.uns")
 
     ccc_output_merged = pd.concat([adata.uns[cellchat_output_key][sample] for sample in adata.uns[cellchat_output_key]])
     ccc_interactions = ccc_output_merged['interaction_name_2'].unique().tolist()
@@ -67,8 +123,8 @@ def construct_inflow_signals_cellchat(adata: sc.AnnData,
         receptors = []
         
         for i, rec in enumerate(receptor_split):
-            if rec not in adata.var_names:
-                receptor_v2_split = ccc_output_merged[ccc_output_merged['interaction_name_2'] == interaction]['receptor'].unique()[0].split('_')
+            if rec not in vars_set:
+                receptor_v2_split = cellchat_interactions_and_tfs[cellchat_interactions_and_tfs['interaction_name_2'] == interaction]['receptor.symbol'].unique()[0].split(', ')
                 
                 receptors.append(receptor_v2_split[i])
             else:
@@ -80,40 +136,9 @@ def construct_inflow_signals_cellchat(adata: sc.AnnData,
             unique_inflow_vars_and_interactions[receptor] = [interaction]
             
         else:
-            interactions_for_receptor = unique_inflow_vars_and_interactions[receptor]
-            interactions_for_receptor.append(interaction)
-            unique_inflow_vars_and_interactions[receptor] = interactions_for_receptor
-            
+            unique_inflow_vars_and_interactions[receptor].append(interaction)
             
     inflow_vars = sorted(list(unique_inflow_vars_and_interactions.keys()))
-    num_inflow_vars = len(inflow_vars)
-
-    inflow_expressions = np.zeros((adata.n_obs, num_inflow_vars)) 
-
-    for i, receptor in enumerate(inflow_vars):
-        
-        receptor_expression = np.ones((adata.n_obs, ))
-        
-        split_receptor = receptor.split('+')
-        considered_receptors = []
-        
-        for unit in split_receptor:
-            
-            if unit not in adata.var_names:
-                print(unit)
-                
-            else:
-                
-                unit_expression = adata[:, unit].X.toarray().flatten()
-
-                receptor_expression *= unit_expression
-                considered_receptors.append(unit)
-                
-        if len(considered_receptors) != 0:
-            inflow_expressions[:, i] = receptor_expression**(1.0 / len(considered_receptors))
-        
-    inflow_expressions_adjusted = inflow_expressions.copy()
-
     inflow_interactions = []
     unique_inflow_vars_and_tfs = {}
 
@@ -139,20 +164,60 @@ def construct_inflow_signals_cellchat(adata: sc.AnnData,
                     downstream_tfs.append(tf)
                     
         downstream_tfs = np.intersect1d(downstream_tfs, adata.var_names)
+
+        if tfs_to_use is not None:
+            downstream_tfs = np.intersect1d(downstream_tfs, tfs_to_use)
         
         unique_inflow_vars_and_tfs[receptor] = sorted(list(downstream_tfs))
-        
-        if len(downstream_tfs) != 0:
+
+    split_receptors = [receptor.split('+') for receptor in inflow_vars]
+    unique_receptors = sorted({unit for rec in split_receptors for unit in rec})
+    receptor_expression = _dense_expr(adata, unique_receptors)
+    receptor_indices = {rec: i for i, rec in enumerate(unique_receptors)}
+
+    unique_tfs = sorted({tf for tfs in unique_inflow_vars_and_tfs.values() for tf in tfs})
+    tfs_expressions = _dense_expr(adata, unique_tfs)
+    tf_indices = {tf: i for i, tf in enumerate(unique_tfs)}
+
+    inflow_expressions = np.empty((adata.n_obs, len(inflow_vars)))
+    if construction == 'v1': # The original way we did it
+
+        # Take the log to speed up when we take the geometric mean
+        log_receptor_expr = np.log(receptor_expression + 1e-12)
+
+        for k, units in enumerate(split_receptors):
             
-            average_tf_expression = np.zeros((adata.n_obs, ))
+            receptor = inflow_vars[k]
+            unit_cols = [receptor_indices[unit] for unit in units]
+
+            # More efficient way of takingg geometric mean        
+            inflow_expressions[:, k] = np.exp(log_receptor_expr[:, unit_cols].mean(axis=1))
             
-            for tf in downstream_tfs:
-                
-                average_tf_expression += adata[:, tf].X.toarray().flatten()
-                
-            average_tf_expression /= len(downstream_tfs)
+            inflow_downstream_tfs = unique_inflow_vars_and_tfs[receptor]
             
-            inflow_expressions_adjusted[:, i] *= average_tf_expression
+            if len(inflow_downstream_tfs) != 0:
+
+                tf_cols = [tf_indices[tf] for tf in inflow_downstream_tfs]
+                                                                
+                inflow_expressions[:, k] *= tfs_expressions[:, tf_cols].mean(axis=1)
+    
+    else: # New method to simplify everything
+
+        for k, units in enumerate(split_receptors):
+            
+            receptor = inflow_vars[k]
+            unit_cols = [receptor_indices[unit] for unit in units]
+
+            # Take the minimum instead of the geometric mean (it's kind of equivalent, you're really weighted down by the minimum of the sub-units)
+            rec_expression = receptor_expression[:, unit_cols].min(axis=1)
+
+            # Take the maximum because you just need SOME activation
+            inflow_downstream_tfs = unique_inflow_vars_and_tfs[receptor]
+            tf_cols = [tf_indices[tf] for tf in inflow_downstream_tfs] if len(inflow_downstream_tfs) != 0 else None
+            tf_expression = tfs_expressions[:, tf_cols].max(axis=1) if tf_cols is not None else np.ones_like(rec_expression)
+
+            # More  numerically stable way of taking geometric mean 
+            inflow_expressions[:, k] = np.sqrt(np.multiply(rec_expression, tf_expression))
             
     inflow_downstream_tfs = []
     for i, inflow_var in enumerate(inflow_vars):
@@ -161,129 +226,91 @@ def construct_inflow_signals_cellchat(adata: sc.AnnData,
         downstream_tfs = unique_inflow_vars_and_tfs[inflow_var]
         inflow_downstream_tfs.append('_'.join(sorted(downstream_tfs)))
         
-    adata_inflow = sc.AnnData(X=inflow_expressions_adjusted)
+    adata_inflow = AnnData(X=inflow_expressions)
     adata_inflow.var.index = pd.Index(inflow_vars)
-    adata_inflow.var['downstream_tfs'] = inflow_downstream_tfs
-    adata_inflow.var['type'] = 'inflow' # Define variable types
-    adata_inflow.var['interactions'] = inflow_interactions
+    adata_inflow.var['Downstream_TF'] = inflow_downstream_tfs
+    adata_inflow.var['Type'] = 'inflow' # Define variable types
+    adata_inflow.var['Interaction'] = inflow_interactions
 
     return adata_inflow, inflow_vars
 
-def construct_outflow_signals_cellchat(adata: sc.AnnData,
+def construct_outflow_signals_cellchat(adata: AnnData,
                                     cellchat_output_key: str, 
-                                    ):
+                                    ) -> Tuple[AnnData, list[str]]:
     
     cellchat_output_merged = pd.concat([adata.uns[cellchat_output_key][sample] for sample in adata.uns[cellchat_output_key]])
     cellchat_interactions = cellchat_output_merged['interaction_name_2'].unique().tolist()
-    outflow_vars = []
     relevant_interactions = {}
 
     for inter in cellchat_interactions:
 
         ligand = inter.split(' - ')[0]
 
-        if ligand not in outflow_vars:
+        if ligand not in relevant_interactions:
 
-            add_ligand = False
+            ligand_expr = _safe_get(adata, ligand)
 
-            # Sometimes this ligand not is not the actual symbol name (CellChat errors)
-            if ligand not in adata.var_names:
-                # Get the alternative name for the ligand
+            # Check if the alternative ligand name (sometimes CellChat is inconsistent)
+            if ligand_expr is None:
+
                 ligand = cellchat_output_merged[cellchat_output_merged['interaction_name_2'] == inter]['ligand'].values[0]
 
-                if (ligand in adata.var_names)&(ligand not in outflow_vars):
-                    add_ligand = True
+                ligand_expr = _safe_get(adata, ligand)
                     
-
-            else:
-                if ligand not in outflow_vars:
-                    add_ligand = True
-
-            if add_ligand:
-                outflow_vars.append(ligand)
-
+            if ligand_expr is not None and ligand not in relevant_interactions:
                 relevant_interactions[ligand] = [inter]
 
         else:
-            interactions_with_ligand = relevant_interactions[ligand]
-            interactions_with_ligand.append(inter)
-            relevant_interactions[ligand] = interactions_with_ligand
+            relevant_interactions[ligand].append(inter)
 
-    outflow_expressions = np.zeros((adata.n_obs, len(outflow_vars)))
+    outflow_vars = list(relevant_interactions.keys())
 
-    for i, signal in enumerate(outflow_vars):
-        outflow_expressions[:, i] = adata[:, signal].X.toarray().flatten()
+    outflow_expressions = _dense_expr(adata, outflow_vars)
 
-    adata_outflow = sc.AnnData(X=outflow_expressions)
+    adata_outflow = AnnData(X=outflow_expressions)
     adata_outflow.var.index = pd.Index(outflow_vars)
-    adata_outflow.var['downstream_tfs'] = '' # For housekeeping for later
-    adata_outflow.var['type'] = 'outflow' # Define variable types
+    adata_outflow.var['Downstream_TF'] = '' # For housekeeping for later
+    adata_outflow.var['Type'] = 'outflow' # Define variable types
 
     relevant_interactions_of_ligands = []
     for ligand in outflow_vars:
         interactions_of_ligand = relevant_interactions[ligand]
         relevant_interactions_of_ligands.append('/'.join(interactions_of_ligand))
         
-    adata_outflow.var['interactions'] = relevant_interactions_of_ligands # Define variable types
+    adata_outflow.var['Interaction'] = relevant_interactions_of_ligands # Define variable types
 
     return adata_outflow, outflow_vars
 
-def construct_flows_from_cellchat(adata: sc.AnnData,
+def construct_flows_from_cellchat(adata: AnnData,
                                 cellchat_output_key: str,
-                                gem_expr_key: str = 'X_gem',
-                                scale_gem_expr: bool = True,
-                                model_organism: str= 'mouse',
-                                flowsig_network_key: str = 'flowsig_network',
-                                flowsig_expr_key: str = 'X_flow'):
+                                model_organism: Literal['human', 'mouse'] = 'human',
+                                tfs_to_use: Optional[list[str]] = None,
+                                config: FlowSigConfig = FlowSigConfig(),
+                                construction: Literal['v1', 'v2'] = 'v1') -> None:
 
+    model_organisms = ['human', 'mouse']
 
+    if model_organism not in model_organisms:
+        raise ValueError ("Invalid model organism. Please select one of: %s" % model_organisms)
+    
+    if cellchat_output_key not in adata.uns:
+        raise KeyError(f"'{cellchat_output_key}' not found in adata.uns")
+    
     # Define the expression
     adata_outflow, outflow_vars = construct_outflow_signals_cellchat(adata, cellchat_output_key)
 
-    adata_inflow, inflow_vars = construct_inflow_signals_cellchat(adata, cellchat_output_key, model_organism)
+    adata_inflow, inflow_vars = construct_inflow_signals_cellchat(adata, cellchat_output_key, model_organism, tfs_to_use, construction)
 
-    adata_gem, flow_gem_vars = construct_gem_expressions(adata, gem_expr_key, scale_gem_expr)
+    adata_gem, flow_gem_vars = construct_gem_expressions(adata, config.gem_expr_key, config.scale_gem_expr)
 
-    # Determine the flow_variables
-    flow_variables = outflow_vars + inflow_vars + flow_gem_vars
-
-    flow_expressions = np.zeros((adata.n_obs, len(flow_variables)))
-
-    for i, outflow_var in enumerate(outflow_vars):
-        flow_expressions[:, i] = adata_outflow[:, outflow_var].X.toarray().flatten()
-
-    for i, inflow_var in enumerate(inflow_vars):
-        flow_expressions[:, len(outflow_vars) + i] = adata_inflow[:, inflow_var].X.toarray().flatten()
-
-    for i, gem in enumerate(flow_gem_vars):
-        flow_expressions[:, len(outflow_vars) + len(inflow_vars) + i] = adata_gem[:, gem].X.flatten()
-
-    flow_variable_types = adata_outflow.var['type'].tolist() \
-                            + adata_inflow.var['type'].tolist() \
-                            + adata_gem.var['type'].tolist()
+    _assemble_flows(adata, adata_outflow, adata_inflow, adata_gem, config=config)
     
-    flow_downstream_tfs = adata_outflow.var['downstream_tfs'].tolist() \
-                            + adata_inflow.var['downstream_tfs'].tolist() \
-                            + adata_gem.var['downstream_tfs'].tolist()
-    
-    flow_interactions = adata_outflow.var['interactions'].tolist() \
-                            + adata_inflow.var['interactions'].tolist() \
-                            + adata_gem.var['interactions'].tolist()
-
-    # Store the type, relevant downstream_TF, and received interactions for each variable
-    # Store all the information on the flow variables
-    flow_var_info = pd.DataFrame(index = pd.Index(flow_variables),
-                                 data = {'Type': flow_variable_types,
-                                      'Downstream_TF': flow_downstream_tfs,
-                                      'Interaction': flow_interactions})
-    
-    adata.obsm[flowsig_expr_key] = flow_expressions
-    adata.uns[flowsig_network_key] = {'flow_var_info': flow_var_info}
-    
-def construct_inflow_signals_cellphonedb(adata: sc.AnnData,
+def construct_inflow_signals_cellphonedb(adata: AnnData,
                                     cellphonedb_output_key: str,
-                                    cellphonedb_active_tfs_key: str):
+                                    cellphonedb_active_tfs_key: str) -> Tuple[AnnData, list[str]]:
     
+    vars_set = set(adata.var_names)
+
     ccc_output_merged = pd.concat([adata.uns[cellphonedb_output_key][sample] for sample in adata.uns[cellphonedb_output_key]])
     cpdb_active_tfs_merged = pd.concat([adata.uns[cellphonedb_active_tfs_key][sample] for sample in adata.uns[cellphonedb_active_tfs_key]])
     ccc_interactions = ccc_output_merged['interacting_pair'].unique().tolist()
@@ -298,24 +325,17 @@ def construct_inflow_signals_cellphonedb(adata: sc.AnnData,
         receptors = ccc_output_merged[ccc_output_merged['interacting_pair'] == interaction]['gene_b'].dropna().unique().tolist()
         
         for receptor in receptors:
-            if receptor in adata.var_names:
+            if receptor in vars_set:
                 if receptor not in unique_inflow_vars_and_interactions:
                     unique_inflow_vars_and_interactions[receptor] = [interaction]
                     
                 else:
-                    interactions_for_receptor = unique_inflow_vars_and_interactions[receptor]
-                    interactions_for_receptor.append(interaction)  
-                    unique_inflow_vars_and_interactions[receptor] = interactions_for_receptor
+                    unique_inflow_vars_and_interactions[receptor].append(interaction)
                 
     inflow_vars = sorted(list(unique_inflow_vars_and_interactions.keys()))
-    num_inflow_vars = len(inflow_vars)
+            
+    inflow_expressions = _dense_expr(adata, inflow_vars)
 
-    inflow_expressions = np.zeros((adata.n_obs, num_inflow_vars)) 
-
-    for i, receptor in enumerate(inflow_vars):
-        
-        inflow_expressions[:, i] = adata[:, receptor].X.toarray().flatten()
-        
     inflow_expressions_adjusted = inflow_expressions.copy()
 
     inflow_interactions = []
@@ -339,14 +359,8 @@ def construct_inflow_signals_cellphonedb(adata: sc.AnnData,
         
         if len(possible_downstream_tfs) != 0:
             
-            average_tf_expression = np.zeros((adata.n_obs, ))
-            
-            for tf in possible_downstream_tfs:
-                
-                average_tf_expression += adata[:, tf].X.toarray().flatten()
-                
-            average_tf_expression /= len(possible_downstream_tfs)
-            
+            average_tf_expression = _dense_expr(adata, possible_downstream_tfs).mean(1).ravel()
+                            
             inflow_expressions_adjusted[:, i] *= average_tf_expression
             
     inflow_downstream_tfs = []
@@ -356,20 +370,21 @@ def construct_inflow_signals_cellphonedb(adata: sc.AnnData,
         downstream_tfs = unique_inflow_vars_and_tfs[inflow_var]
         inflow_downstream_tfs.append('_'.join(sorted(downstream_tfs)))
         
-    adata_inflow = sc.AnnData(X=inflow_expressions_adjusted)
+    adata_inflow = AnnData(X=inflow_expressions_adjusted)
     adata_inflow.var.index = pd.Index(inflow_vars)
-    adata_inflow.var['downstream_tfs'] = inflow_downstream_tfs
-    adata_inflow.var['type'] = 'inflow' # Define variable types
-    adata_inflow.var['interactions'] = inflow_interactions
+    adata_inflow.var['Downstream_TF'] = inflow_downstream_tfs
+    adata_inflow.var['Type'] = 'inflow' # Define variable types
+    adata_inflow.var['Interaction'] = inflow_interactions
 
     return adata_inflow, inflow_vars
 
-def construct_outflow_signals_cellphonedb(adata: sc.AnnData,
-                                    cellphonedb_output_key: str):
-    
+def construct_outflow_signals_cellphonedb(adata: AnnData,
+                                    cellphonedb_output_key: str) -> Tuple[AnnData, list[str]]:
+
+    vars_set = set(adata.var_names)
+
     cellphonedb_output_merged = pd.concat([adata.uns[cellphonedb_output_key][sample] for sample in adata.uns[cellphonedb_output_key]])
     cellphonedb_interactions = cellphonedb_output_merged['interacting_pair'].unique().tolist()
-    outflow_vars = []
     relevant_interactions = {}
 
     for inter in cellphonedb_interactions:
@@ -377,109 +392,71 @@ def construct_outflow_signals_cellphonedb(adata: sc.AnnData,
         ligands = cellphonedb_output_merged[cellphonedb_output_merged['interacting_pair'] == inter]['gene_a'].dropna().unique().tolist()
 
         for ligand in ligands:
-            if (ligand in adata.var_names):
+            if (ligand in vars_set):
 
-
-                if (ligand not in outflow_vars):
-                    outflow_vars.append(ligand)
-
+                if (ligand not in relevant_interactions):
                     relevant_interactions[ligand] = [inter]
 
                 else:
-                    interactions_with_ligand = relevant_interactions[ligand]
-                    interactions_with_ligand.append(inter)
-                    relevant_interactions[ligand] = interactions_with_ligand
+                    relevant_interactions[ligand].append(inter)
 
-    outflow_expressions = np.zeros((adata.n_obs, len(outflow_vars)))
+    outflow_vars = list(relevant_interactions.keys())
 
-    for i, signal in enumerate(outflow_vars):
-        outflow_expressions[:, i] = adata[:, signal].X.toarray().flatten()
+    outflow_expressions = _dense_expr(adata, outflow_vars)
 
-    adata_outflow = sc.AnnData(X=outflow_expressions)
+    adata_outflow = AnnData(X=outflow_expressions)
     adata_outflow.var.index = pd.Index(outflow_vars)
-    adata_outflow.var['downstream_tfs'] = '' # For housekeeping for later
-    adata_outflow.var['type'] = 'outflow' # Define variable types
+    adata_outflow.var['Downstream_TF'] = '' # For housekeeping for later
+    adata_outflow.var['Type'] = 'outflow' # Define variable types
 
     relevant_interactions_of_ligands = []
     for ligand in outflow_vars:
         interactions_of_ligand = relevant_interactions[ligand]
         relevant_interactions_of_ligands.append('/'.join(interactions_of_ligand))
         
-    adata_outflow.var['interactions'] = relevant_interactions_of_ligands # Define variable types
+    adata_outflow.var['Interaction'] = relevant_interactions_of_ligands # Define variable types
 
     return adata_outflow, outflow_vars
 
-def construct_flows_from_cellphonedb(adata: sc.AnnData,
+def construct_flows_from_cellphonedb(adata: AnnData,
                                 cellphonedb_output_key: str,
                                 cellphonedb_tfs_key: str,
-                                gem_expr_key: str = 'X_gem',
-                                scale_gem_expr: bool = True,
                                 model_organism: str = 'human',
-                                flowsig_network_key: str = 'flowsig_network',
-                                flowsig_expr_key: str = 'X_flow'):
+                                config: FlowSigConfig = FlowSigConfig()):
 
     if model_organism != 'human':
         ValueError("CellPhoneDB only supports human data.")
+
+    if cellphonedb_output_key not in adata.uns:
+        raise KeyError(f"'{cellphonedb_output_key}' not found in adata.uns")
+    
+    if cellphonedb_tfs_key not in adata.uns:
+        raise KeyError(f"'{cellphonedb_tfs_key}' not found in adata.uns")   
 
     # Define the expression
     adata_outflow, outflow_vars = construct_outflow_signals_cellphonedb(adata, cellphonedb_output_key)
 
     adata_inflow, inflow_vars = construct_inflow_signals_cellphonedb(adata, cellphonedb_output_key, cellphonedb_tfs_key)
 
-    adata_gem, flow_gem_vars = construct_gem_expressions(adata, gem_expr_key, scale_gem_expr)
+    adata_gem, flow_gem_vars = construct_gem_expressions(adata, config.gem_expr_key, config.scale_gem_expr)
 
-    # Determine the flow_variables
-    flow_variables = outflow_vars + inflow_vars + flow_gem_vars
-
-    flow_expressions = np.zeros((adata.n_obs, len(flow_variables)))
-
-    for i, outflow_var in enumerate(outflow_vars):
-        flow_expressions[:, i] = adata_outflow[:, outflow_var].X.toarray().flatten()
-
-    for i, inflow_var in enumerate(inflow_vars):
-        flow_expressions[:, len(outflow_vars) + i] = adata_inflow[:, inflow_var].X.toarray().flatten()
-
-    for i, gem in enumerate(flow_gem_vars):
-        flow_expressions[:, len(outflow_vars) + len(inflow_vars) + i] = adata_gem[:, gem].X.flatten()
-
-    flow_variable_types = adata_outflow.var['type'].tolist() \
-                            + adata_inflow.var['type'].tolist() \
-                            + adata_gem.var['type'].tolist()
+    _assemble_flows(adata, adata_outflow, adata_inflow, adata_gem, config=config)
     
-    flow_downstream_tfs = adata_outflow.var['downstream_tfs'].tolist() \
-                            + adata_inflow.var['downstream_tfs'].tolist() \
-                            + adata_gem.var['downstream_tfs'].tolist()
-    
-    flow_interactions = adata_outflow.var['interactions'].tolist() \
-                            + adata_inflow.var['interactions'].tolist() \
-                            + adata_gem.var['interactions'].tolist()
-
-    # Store the type, relevant downstream_TF, and received interactions for each variable
-    # Store all the information on the flow variables
-    flow_var_info = pd.DataFrame(index = pd.Index(flow_variables),
-                                 data = {'Type': flow_variable_types,
-                                      'Downstream_TF': flow_downstream_tfs,
-                                      'Interaction': flow_interactions})
-    
-    adata.obsm[flowsig_expr_key] = flow_expressions
-    adata.uns[flowsig_network_key] = {'flow_var_info': flow_var_info}
-    
-def construct_inflow_signals_liana(adata: sc.AnnData,
+def construct_inflow_signals_liana(adata: AnnData,
                                     liana_output_key: str, 
                                     use_tfs: bool = False,
-                                    model_organism: str = 'human'):
+                                    model_organism: Literal['human', 'mouse'] = 'human') -> Tuple[AnnData, list[str]]:
     
     model_organisms = ['human', 'mouse']
 
     if model_organism not in model_organisms:
         raise ValueError ("Invalid model organism. Please select one of: %s" % model_organisms)
+
+    vars_set = set(adata.var_names)
     
     if use_tfs:
-    
-        data_dir = os.path.join(os.path.dirname(__file__), '..', 'data')
-        data_path = os.path.join(data_dir, 'cellchat_interactions_and_tfs_' + model_organism + '.csv')
 
-        cellchat_interactions_and_tfs = pd.read_csv(data_path, index_col=0)
+        cellchat_interactions_and_tfs = _load_cellchat_tfs(model_organism)
 
         ccc_output_merged = pd.concat([adata.uns[liana_output_key][sample] for sample in adata.uns[liana_output_key]])
         inflow_vars = sorted(ccc_output_merged['receptor_complex'].unique().tolist())
@@ -506,32 +483,23 @@ def construct_inflow_signals_liana(adata: sc.AnnData,
             unique_inflow_vars_and_interactions[inflow_var] = interactions_for_receptor
                 
         inflow_vars = sorted(list(unique_inflow_vars_and_interactions.keys()))
-        num_inflow_vars = len(inflow_vars)
+        split_receptors = [receptor.split('+') for receptor in inflow_vars]
+        unique_receptors = sorted({unit for rec in split_receptors for unit in rec})
 
-        inflow_expressions = np.zeros((adata.n_obs, num_inflow_vars)) 
+        receptor_expression = _dense_expr(adata, unique_receptors)
 
-        for i, receptor in enumerate(inflow_vars):
-            
-            receptor_expression = np.ones((adata.n_obs, ))
-            
-            split_receptor = receptor.split('+')
-            considered_receptors = []
-            
-            for unit in split_receptor:
-                
-                if unit not in adata.var_names:
-                    print(unit)
-                    
-                else:
-                    
-                    unit_expression = adata[:, unit].X.toarray().flatten()
+        receptor_indices = {rec: i for i, rec in enumerate(unique_receptors)}
+        # Take the log to speed up when we take the geometric mean
+        log_receptor_expr = np.log(receptor_expression + 1e-12)
 
-                    receptor_expression *= unit_expression
-                    considered_receptors.append(unit)
-                    
-            if len(considered_receptors) != 0:
-                inflow_expressions[:, i] = receptor_expression**(1.0 / len(considered_receptors))
+        inflow_expressions = np.empty((adata.n_obs, len(inflow_vars)))
+        for k, units in enumerate(split_receptors):
             
+            unit_cols = [receptor_indices[unit] for unit in units]
+
+            # More efficient way of takingg geometric mean        
+            inflow_expressions[:, k] = np.exp(log_receptor_expr[:, unit_cols].mean(axis=1))
+        
         inflow_expressions_adjusted = inflow_expressions.copy()
 
         inflow_interactions = []
@@ -563,14 +531,8 @@ def construct_inflow_signals_liana(adata: sc.AnnData,
             
             if len(downstream_tfs) != 0:
                 
-                average_tf_expression = np.zeros((adata.n_obs, ))
-                
-                for tf in downstream_tfs:
-                    
-                    average_tf_expression += adata[:, tf].X.toarray().flatten()
-                    
-                average_tf_expression /= len(downstream_tfs)
-                
+                average_tf_expression = _dense_expr(adata, downstream_tfs).mean(axis=1).ravel()
+                                    
                 inflow_expressions_adjusted[:, i] *= average_tf_expression
                 
         inflow_downstream_tfs = []
@@ -580,17 +542,19 @@ def construct_inflow_signals_liana(adata: sc.AnnData,
             downstream_tfs = unique_inflow_vars_and_tfs[inflow_var]
             inflow_downstream_tfs.append('_'.join(sorted(downstream_tfs)))
             
-        adata_inflow = sc.AnnData(X=inflow_expressions_adjusted)
+        adata_inflow = AnnData(X=inflow_expressions_adjusted)
         adata_inflow.var.index = pd.Index(inflow_vars)
-        adata_inflow.var['downstream_tfs'] = inflow_downstream_tfs
-        adata_inflow.var['type'] = 'inflow' # Define variable types
-        adata_inflow.var['interactions'] = inflow_interactions
+        adata_inflow.var['Downstream_TF'] = inflow_downstream_tfs
+        adata_inflow.var['Type'] = 'inflow' # Define variable types
+        adata_inflow.var['Interaction'] = inflow_interactions
 
         return adata_inflow, inflow_vars
     
-def construct_outflow_signals_liana(adata: sc.AnnData,
+def construct_outflow_signals_liana(adata: AnnData,
                                     liana_output_key: str, 
-                                    ):
+                                    ) -> Tuple[AnnData, list[str]]:
+    vars_set = set(adata.var_names)
+
     liana_output_merged = pd.concat([adata.uns[liana_output_key][sample] for sample in adata.uns[liana_output_key]])
    
     outflow_vars = sorted(liana_output_merged['ligand_complex'].unique().tolist())
@@ -614,109 +578,57 @@ def construct_outflow_signals_liana(adata: sc.AnnData,
         relevant_interactions[outflow_var] = interactions_with_ligand
 
     outflow_expressions = np.zeros((adata.n_obs, len(outflow_vars)))
+    split_ligands = [ligand.split('+') for receptor in outflow_vars]
+    unique_ligands = sorted({unit for lig in split_ligands for unit in lig})
 
-    for i, ligand in enumerate(outflow_vars):
-            
-        ligand_expression = np.ones((adata.n_obs, ))
+    ligand_expression = _dense_expr(adata, unique_ligands)
 
-        split_ligand = ligand.split('+')
-        considered_ligands = []
+    ligand_indices = {lig: i for i, lig in enumerate(unique_ligands)}
+    # Take the log to speed up when we take the geometric mean
+    log_ligand_expr = np.log(ligand_expression + 1e-12)
+
+    outflow_expressions = np.empty((adata.n_obs, len(outflow_vars)))
+    for k, units in enumerate(split_ligands):
         
-        for unit in split_ligand:
-            
-            if unit not in adata.var_names:
-                print(unit)
-                
-            else:
-                
-                unit_expression = adata[:, unit].X.toarray().flatten()
+        unit_cols = [ligand_indices[unit] for unit in units]
 
-                ligand_expression *= unit_expression
-                considered_ligands.append(unit)
-                
-        if len(considered_ligands) != 0:
-            outflow_expressions[:, i] = ligand_expression**(1.0 / len(considered_ligands))
+        # More efficient way of takingg geometric mean        
+        outflow_expressions[:, k] = np.exp(log_ligand_expr[:, unit_cols].mean(axis=1))
 
-    adata_outflow = sc.AnnData(X=outflow_expressions)
+    adata_outflow = AnnData(X=outflow_expressions)
     adata_outflow.var.index = pd.Index(outflow_vars)
-    adata_outflow.var['downstream_tfs'] = '' # For housekeeping for later
-    adata_outflow.var['type'] = 'outflow' # Define variable types
+    adata_outflow.var['Downstream_TF'] = '' # For housekeeping for later
+    adata_outflow.var['Type'] = 'outflow' # Define variable types
 
     relevant_interactions_of_ligands = []
     for ligand in outflow_vars:
         interactions_of_ligand = relevant_interactions[ligand]
         relevant_interactions_of_ligands.append('/'.join(interactions_of_ligand))
         
-    adata_outflow.var['interactions'] = relevant_interactions_of_ligands # Define variable types
+    adata_outflow.var['Interaction'] = relevant_interactions_of_ligands # Define variable types
 
     return adata_outflow, outflow_vars
    
-def construct_flows_from_liana(adata: sc.AnnData,
+def construct_flows_from_liana(adata: AnnData,
                                 liana_output_key: str,
-                                gem_expr_key: str = 'X_gem',
-                                scale_gem_expr: bool = True,
                                 use_tfs: bool = False,
-                                model_organism: str= 'mouse',
-                                flowsig_network_key: str = 'flowsig_network',
-                                flowsig_expr_key: str = 'X_flow'):
+                                model_organism: Literal['human', 'mouse'] = 'human',
+                                config: FlowSigConfig = FlowSigConfig()) -> None:
 
+    if liana_output_key not in adata.uns:
+        raise KeyError(f"'{liana_output_key}' not found in adata.uns")
+    
     # Define the expression
     adata_outflow, outflow_vars = construct_outflow_signals_liana(adata, liana_output_key)
 
     adata_inflow, inflow_vars = construct_inflow_signals_liana(adata, liana_output_key, use_tfs, model_organism)
 
-    adata_gem, flow_gem_vars = construct_gem_expressions(adata, gem_expr_key, scale_gem_expr)
+    adata_gem, flow_gem_vars = construct_gem_expressions(adata, config.gem_expr_key, config.scale_gem_expr)
 
-    # Determine the flow_variables
-    flow_variables = outflow_vars + inflow_vars + flow_gem_vars
+    _assemble_flows(adata, adata_outflow, adata_inflow, adata_gem, config=config)
 
-    flow_expressions = np.zeros((adata.n_obs, len(flow_variables)))
-
-    for i, outflow_var in enumerate(outflow_vars):
-        flow_expressions[:, i] = adata_outflow[:, outflow_var].X.toarray().flatten()
-
-    for i, inflow_var in enumerate(inflow_vars):
-        flow_expressions[:, len(outflow_vars) + i] = adata_inflow[:, inflow_var].X.toarray().flatten()
-
-    for i, gem in enumerate(flow_gem_vars):
-        flow_expressions[:, len(outflow_vars) + len(inflow_vars) + i] = adata_gem[:, gem].X.flatten()
-
-    flow_variable_types = adata_outflow.var['type'].tolist() \
-                            + adata_inflow.var['type'].tolist() \
-                            + adata_gem.var['type'].tolist()
-    
-    flow_downstream_tfs = adata_outflow.var['downstream_tfs'].tolist() \
-                            + adata_inflow.var['downstream_tfs'].tolist() \
-                            + adata_gem.var['downstream_tfs'].tolist()
-    
-    flow_interactions = adata_outflow.var['interactions'].tolist() \
-                            + adata_inflow.var['interactions'].tolist() \
-                            + adata_gem.var['interactions'].tolist()
-
-    # Store the type, relevant downstream_TF, and received interactions for each variable
-    # Store all the information on the flow variables
-    flow_var_info = pd.DataFrame(index = pd.Index(flow_variables),
-                                 data = {'Type': flow_variable_types,
-                                      'Downstream_TF': flow_downstream_tfs,
-                                      'Interaction': flow_interactions})
-    
-    adata.obsm[flowsig_expr_key] = flow_expressions
-    adata.uns[flowsig_network_key] = {'flow_var_info': flow_var_info}
-
-def _commot_ligand_interactions(adata, commot_output_key, ligand, direction):
-    """Resolve exact LR columns from database identities, not gene prefixes."""
-    database = adata.uns[commot_output_key + '-info']['df_ligrec']
-    columns = adata.obsm[commot_output_key + '-sum-' + direction].columns
-    prefix = 'r-' if direction == 'receiver' else 's-'
-    interactions = dict.fromkeys(
-        f"{row.ligand}-{row.receptor}"
-        for row in database.loc[database['ligand'] == ligand].itertuples()
-    )
-    return [interaction for interaction in interactions if prefix + interaction in columns]
-
-
-def construct_inflow_signals_commot(adata: sc.AnnData,
-                                    commot_output_key: str):
+def construct_inflow_signals_commot(adata: AnnData,
+                                    commot_output_key: str) -> Tuple[AnnData, list[str]]:
 
     # Inflow variables are inferred from outflow variables
     outflow_vars = sorted(adata.uns[commot_output_key + '-info']['df_ligrec']['ligand'].unique().tolist())
@@ -724,108 +636,97 @@ def construct_inflow_signals_commot(adata: sc.AnnData,
 
 
     inflow_interactions = []
-    inflow_expressions = np.zeros((adata.n_obs, len(inflow_vars)))
+    inflow_expressions = np.empty((adata.n_obs, len(inflow_vars)))
     for i, inflow_var in enumerate(inflow_vars):
-        lig = outflow_vars[i]
-        inferred_interactions = _commot_ligand_interactions(
-            adata, commot_output_key, lig, 'receiver'
-        )
+        lig = inflow_var.strip('inflow-')
+        inferred_interactions = [pair[2:] for pair in adata.obsm[commot_output_key + '-sum-receiver'].columns if pair.startswith('r-' + lig)]
         inflow_interactions.append('/'.join(sorted(inferred_interactions)))
 
         # We sum the total received signal across each interaction at each spot
-        for inter in inferred_interactions:
-            inflow_expressions[:, i] += adata.obsm[commot_output_key + '-sum-receiver']['r-' + inter]
+        cols = [f"r-{inter}" for inter in inferred_interactions]
+        inflow_expressions[:, i] = adata.obsm[f"{commot_output_key}-sum-receiver"][cols].sum(1)
 
-    adata_inflow = sc.AnnData(X=inflow_expressions)
+    adata_inflow = AnnData(X=inflow_expressions)
     adata_inflow.var.index = pd.Index(inflow_vars)
-    adata_inflow.var['downstream_tfs'] = ''
-    adata_inflow.var['type'] = 'inflow' 
-    adata_inflow.var['interactions'] = inflow_interactions
+    adata_inflow.var['Downstream_TF'] = ''
+    adata_inflow.var['Type'] = 'inflow' 
+    adata_inflow.var['Interaction'] = inflow_interactions
 
     return adata_inflow, inflow_vars
 
-def construct_outflow_signals_commot(adata: sc.AnnData,
-                                    commot_output_key: str, 
-                                    ):
+def construct_outflow_signals_commot(adata: AnnData,
+                                    commot_output_key: str
+                                    ) -> Tuple[AnnData, list[str]]:
     
+    vars_set = set(adata.var_names)
     # Inflow variables are inferred from outflow variables
     outflow_vars = sorted(adata.uns[commot_output_key + '-info']['df_ligrec']['ligand'].unique().tolist())
-    missing = [var for var in outflow_vars if var not in adata.var_names]
-    if missing:
-        raise ValueError(
-            f'Cannot construct outflow signals for ligands absent from var_names: {missing}. '
-            'Complex ligand aggregation is not supported; provide gene-level ligand signals '
-            'or use a database containing only supported ligands.'
-        )
+    outflow_vars = [var for var in outflow_vars if var in vars_set]
 
     outflow_interactions = []
-    outflow_expressions = np.zeros((adata.n_obs, len(outflow_vars)))
 
     for i, outflow_var in enumerate(outflow_vars):
 
-        inferred_interactions = _commot_ligand_interactions(
-            adata, commot_output_key, outflow_var, 'sender'
-        )
+        inferred_interactions = [pair[2:] for pair in adata.obsm[commot_output_key + '-sum-sender'].columns if pair.startswith('s-' + outflow_var)]
         outflow_interactions.append('/'.join(sorted(inferred_interactions)))
 
-        # Outflow signal expression is simply ligand gene expression
-        outflow_expressions[:, i] += adata[:, outflow_var].X.toarray().flatten()
+    # Outflow signal expression is simply ligand gene expression
+    outflow_expressions = _dense_expr(adata, outflow_vars)
 
-    adata_outflow = sc.AnnData(X=outflow_expressions)
+    adata_outflow = AnnData(X=outflow_expressions)
     adata_outflow.var.index = pd.Index(outflow_vars)
-    adata_outflow.var['downstream_tfs'] = ''
-    adata_outflow.var['type'] = 'outflow' 
-    adata_outflow.var['interactions'] = outflow_interactions
+    adata_outflow.var['Downstream_TF'] = ''
+    adata_outflow.var['Type'] = 'outflow' 
+    adata_outflow.var['Interaction'] = outflow_interactions
 
     return adata_outflow, outflow_vars
 
-def construct_flows_from_commot(adata: sc.AnnData,
+def construct_flows_from_commot(adata: AnnData,
                                 commot_output_key: str,
-                                gem_expr_key: str = 'X_gem',
-                                scale_gem_expr: bool = True,
-                                flowsig_network_key: str = 'flowsig_network',
-                                flowsig_expr_key: str = 'X_flow'):
+                                config: FlowSigConfig = FlowSigConfig()) -> None:
+
+    if commot_output_key + '-info' not in adata.uns:
+        raise KeyError(f"'{commot_output_key}' not found in adata.uns")
     
     # Define the expression
     adata_outflow, outflow_vars = construct_outflow_signals_commot(adata, commot_output_key)
 
     adata_inflow, inflow_vars = construct_inflow_signals_commot(adata, commot_output_key)
 
-    adata_gem, flow_gem_vars = construct_gem_expressions(adata, gem_expr_key, scale_gem_expr)
+    adata_gem, flow_gem_vars = construct_gem_expressions(adata, config.gem_expr_key, config.scale_gem_expr)
 
     # Determine the flow_variables
-    flow_variables = outflow_vars + inflow_vars + flow_gem_vars
+    _assemble_flows(adata, adata_outflow, adata_inflow, adata_gem, config=config)
 
-    flow_expressions = np.zeros((adata.n_obs, len(flow_variables)))
+def construct_flow_expressions(
+        adata: AnnData,
+        *,
+        spatial: bool,
+        method: Literal['cellchat', 'cellphonedb', 'liana'] | None = None,
+        **kwargs: Any,
+) -> None:
 
-    for i, outflow_var in enumerate(outflow_vars):
-        flow_expressions[:, i] = adata_outflow[:, outflow_var].X.toarray().flatten()
+    if spatial:
+        # For spatial data, flows are based on COMMOT output
+        construct_flows_from_commot(adata, **kwargs)
+        return
 
-    for i, inflow_var in enumerate(inflow_vars):
-        flow_expressions[:, len(outflow_vars) + i] = adata_inflow[:, inflow_var].X.toarray().flatten()
-
-    for i, gem in enumerate(flow_gem_vars):
-        flow_expressions[:, len(outflow_vars) + len(inflow_vars) + i] = adata_gem[:, gem].X.flatten()
-
-    flow_variable_types = adata_outflow.var['type'].tolist() \
-                            + adata_inflow.var['type'].tolist() \
-                            + adata_gem.var['type'].tolist()
-    
-    flow_downstream_tfs = adata_outflow.var['downstream_tfs'].tolist() \
-                            + adata_inflow.var['downstream_tfs'].tolist() \
-                            + adata_gem.var['downstream_tfs'].tolist()
-    
-    flow_interactions = adata_outflow.var['interactions'].tolist() \
-                            + adata_inflow.var['interactions'].tolist() \
-                            + adata_gem.var['interactions'].tolist()
-
-    # Store the type, relevant downstream_TF, and received interactions for each variable
-    # Store all the information on the flow variables
-    flow_var_info = pd.DataFrame(index = pd.Index(flow_variables),
-                                 data = {'Type': flow_variable_types,
-                                      'Downstream_TF': flow_downstream_tfs,
-                                      'Interaction': flow_interactions})
-    
-    adata.obsm[flowsig_expr_key] = flow_expressions
-    adata.uns[flowsig_network_key] = {'flow_var_info': flow_var_info}
-
+    else:
+        if method is None:
+            raise ValueError(
+                "Argument 'method' must be provided when spatial=False. "
+                "Choose from: 'cellchat', 'cellphonedb', or 'liana'."
+            )
+        
+        method = method.lower()
+        if method == 'cellchat':
+            construct_flows_from_cellchat(adata, **kwargs)
+        elif method == 'cellphonedb':
+            construct_flows_from_cellphonedb(adata, **kwargs)
+        elif method == 'liana':
+            construct_flows_from_liana(adata, **kwargs)
+        else:
+            raise ValueError(
+                f"Unrecognised method '{method}'. "
+                "Valid options are: 'cellchat', 'cellphonedb', or 'liana'."
+            )

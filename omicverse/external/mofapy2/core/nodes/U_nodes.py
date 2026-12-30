@@ -1,6 +1,7 @@
 from __future__ import division
-from .. import gpu_utils
-from ..distributions import *
+from ...core import gpu_utils
+from ...core.distributions import *
+import scipy as s
 import numpy as np
 
 # Import manually defined functions
@@ -226,4 +227,3 @@ class U_GP_Node_mv(MultivariateGaussian_Unobserved_Variational_Node):
         elbo -= self.dim[0] * self.dim[1] / 2.0
 
         return elbo
-

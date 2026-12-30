@@ -15,99 +15,210 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import pandas as pd
 import numpy as np
-import torch
-from sklearn.cluster import KMeans
+from harmonypy._harmony_cpp import HarmonyCpp
+from collections import defaultdict
+import itertools
 import logging
-from datetime import datetime
-from tqdm import tqdm
-from ..._optional import normalize_torch_device
+import operator
+import os
+import sys
 
+# create logger
 logger = logging.getLogger('harmonypy')
-logger.addHandler(logging.NullHandler())
-
-try:
-    from ..._settings import EMOJI, Colors
-except ImportError:
-    EMOJI = {'start': '🚀', 'done': '✅', 'warning': '⚠️', 'cpu': '🖥️', 'gpu': '🚀'}
-    Colors = type('Colors', (), {
-        'CYAN': '\033[96m', 'BOLD': '\033[1m', 'ENDC': '\033[0m',
-        'GREEN': '\033[92m', 'WARNING': '\033[93m',
-    })()
+logger.setLevel(logging.DEBUG)
+if not logger.handlers:
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.DEBUG)
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    ch.setFormatter(formatter)
+    logger.addHandler(ch)
 
 
-def _mlx_available() -> bool:
-    """Check if MLX is installed and Metal GPU is accessible."""
-    try:
-        import mlx.core as mx
-        return mx.metal.is_available()
-    except (ImportError, AttributeError):
-        return False
+def _available_cores():
+    """Number of CPUs this process may run on.
 
-
-def get_device(device=None):
-    """Get the appropriate device for PyTorch operations.
-
-    On Apple Silicon, returns ``'mlx'`` when MLX is available (preferred
-    over PyTorch MPS which is still in beta).  All other platforms use
-    the standard CUDA > CPU fallback.
+    Respects CPU affinity (e.g. Slurm, taskset) where the platform reports it.
     """
-    if device is not None:
-        if device == "mlx":
-            return device
-        return normalize_torch_device(device)
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
 
-    if torch.cuda.is_available():
-        return normalize_torch_device("cuda")
-    elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-        if _mlx_available():
-            return "mlx"
-        return torch.device('mps')
-    else:
-        return torch.device('cpu')
+
+def _physical_cores():
+    """Number of physical cores this process may run on, or None if unknown.
+
+    The hardware threads of one core (hyperthreads) count once. On Linux,
+    these are the cores of the CPUs in the process's affinity mask (e.g.
+    Slurm, taskset); on macOS, all cores.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        cores = set()
+        try:
+            for cpu in os.sched_getaffinity(0):
+                with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list", encoding="ascii") as f:
+                    cores.add(f.read().strip())
+        except OSError:
+            return None
+        return len(cores) or None
+    if sys.platform == "darwin":
+        import ctypes
+        n, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+        status = ctypes.CDLL(None).sysctlbyname(
+            b"hw.physicalcpu", ctypes.byref(n), ctypes.byref(size), None, ctypes.c_size_t(0)
+        )
+        return n.value if status == 0 and n.value > 0 else None
+    return None
+
+
+def _missing(label):
+    """Whether label is None, NaN, NaT or pandas.NA."""
+    try:
+        return label is None or bool(label != label)
+    except TypeError:  # pandas.NA cannot be converted to bool
+        return True
+
+
+def _factorize(labels, name="labels"):
+    """Number the distinct labels in sorted order.
+
+    Returns (codes, n): codes[i] is the rank of labels[i] among the n distinct
+    labels, as np.unique(labels, return_inverse=True) gives. np.unique sorts
+    every label, which is slow for strings (7-23 s for 16 million), so labels
+    other than numbers are numbered in one pass through a hash table, and then
+    only the n distinct labels are sorted, as pandas.factorize(sort=True)
+    does. A pandas Categorical's codes are renumbered without reading the
+    labels. Missing labels (None, NaN, NaT or pandas.NA) raise ValueError,
+    naming the labels as name.
+    """
+    missing = ValueError(f"{name} has missing labels (None, NaN or NaT); label those cells or remove them")
+    categorical = getattr(labels, "cat", labels)  # a pandas Series's categorical values
+    codes, categories = getattr(categorical, "codes", None), getattr(categorical, "categories", None)
+    if codes is not None and categories is not None:
+        codes = np.asarray(codes)
+        if codes.size and codes.min() < 0:
+            raise missing
+        if codes.size:
+            used = np.flatnonzero(np.bincount(codes, minlength=len(categories)))
+            uniques, inverse = np.unique(np.asarray(categories)[used], return_inverse=True)
+            rank = np.empty(len(categories), dtype=np.intp)
+            rank[used] = inverse.reshape(-1)
+            return rank[codes], len(uniques)
+    labels = np.asarray(labels).reshape(-1)
+    kind = labels.dtype.kind
+    if (kind in "fc" and np.isnan(labels).any()) or (kind in "mM" and np.isnat(labels).any()):
+        raise missing
+    if kind not in "biufcmM":  # np.unique is fast for numbers
+        try:
+            # Number the labels in the order they first appear (in C: dict
+            # lookups through map).
+            first_seen = defaultdict(itertools.count().__next__)
+            codes = np.fromiter(map(first_seen.__getitem__, labels.tolist()), dtype=np.intp, count=labels.size)
+            distinct = list(first_seen)
+        except TypeError:  # labels that cannot be hashed
+            distinct = None
+        if distinct is not None:
+            if any(map(_missing, distinct)):
+                raise missing
+            try:
+                # Renumber them in sorted order. np.unique merges equal labels
+                # that hash differently (np.float32(0.1) and 0.1), so leave
+                # those to it.
+                order = sorted(range(len(distinct)), key=distinct.__getitem__)
+                ordered = [distinct[i] for i in order]
+                if all(map(operator.lt, ordered, ordered[1:])):
+                    rank = np.empty(len(distinct), dtype=np.intp)
+                    rank[order] = np.arange(len(distinct))
+                    return rank[codes], len(distinct)
+            except (TypeError, ValueError, OverflowError):  # labels that cannot be sorted
+                pass
+    uniques, codes = np.unique(labels, return_inverse=True)
+    return codes.reshape(-1), len(uniques)
+
+
+def _numbers(values, name):
+    """values (a number, sequence, NumPy array or NumPy scalar) as a float32 array.
+
+    An (n, 1) or (1, n) array is read as a sequence of n numbers. Anything that
+    is not real numbers raises ValueError.
+    """
+    try:
+        array = np.asarray(values)
+        if array.dtype.kind == "O":
+            array = array.astype(np.float64)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"{name} must be a number or a sequence of numbers") from err
+    if array.dtype.kind not in "biuf":
+        raise ValueError(f"{name} must be a number or a sequence of numbers, not {array.dtype}")
+    if array.ndim > 1 and array.size == max(array.shape):
+        array = array.reshape(-1)
+    return array.astype(np.float32)
+
+
+def _per_batch(values, phi_n, name, other=None):
+    """Expand a parameter to one float32 value per batch.
+
+    values is one number for all batches, one per batch variable, or one per
+    batch. phi_n holds the number of batches of each variable. other describes
+    any other accepted form, for the error message.
+    """
+    values = _numbers(values, name)
+    if values.ndim == 0:
+        return np.repeat(values, np.sum(phi_n))
+    if values.ndim == 1 and len(values) == len(phi_n):
+        return np.repeat(values, phi_n)
+    if values.ndim == 1 and len(values) == np.sum(phi_n):
+        return values
+    forms = ["one number", f"one per batch variable ({len(phi_n)})", f"one per batch ({np.sum(phi_n)})"]
+    forms += [other] if other else []
+    raise ValueError(f"{name} must be {', '.join(forms[:-1])}, or {forms[-1]}; got shape {values.shape}")
 
 
 def run_harmony(
     data_mat: np.ndarray,
-    meta_data: pd.DataFrame,
+    meta_data,
     vars_use,
     theta=None,
     lamb=None,
-    sigma=0.1, 
+    sigma=0.1,
     nclust=None,
     tau=0,
-    block_size=0.05, 
+    block_size=0.05,
     max_iter_harmony=10,
-    max_iter_kmeans=20,
-    epsilon_cluster=1e-5,
-    epsilon_harmony=1e-4, 
+    max_iter_kmeans=4,
+    epsilon_cluster=1e-3,
+    epsilon_harmony=1e-2,
     alpha=0.2,
+    batch_prop_cutoff=1e-5,
     verbose=True,
     random_state=0,
-    device=None,
-    **kwargs
+    ncores=0,
 ):
     """Run Harmony batch effect correction.
 
-    This is a PyTorch implementation matching the R package formulas.
-    Supports CPU and GPU (CUDA, MPS) acceleration.
-    
     Parameters
     ----------
     data_mat : np.ndarray
         PCA embedding matrix (cells x PCs or PCs x cells)
-    meta_data : pd.DataFrame
-        Metadata with batch variables (cells x variables)
+    meta_data : dict-like
+        Metadata with batch variables (cells x variables).
+        Accepts pandas DataFrame, dict of arrays, or any object
+        supporting ``meta_data[var]`` column access and ``.shape[0]``.
     vars_use : str or list
         Column name(s) in meta_data to use for batch correction
-    theta : float or list, optional
-        Diversity penalty parameter(s). Default is 2 for each batch.
-    lamb : float or list, optional
-        Ridge regression penalty. Default is 1 for each batch.
-        If -1, lambda is estimated automatically (matches R package).
-    sigma : float, optional
-        Kernel bandwidth for soft clustering. Default is 0.1.
+    theta : float or array-like, optional
+        Diversity penalty: one number for all batches, one per batch
+        variable (in the order of vars_use), or one per batch (each
+        variable's levels in sorted order). Default is 2.
+    lamb : float or array-like, optional
+        Ridge regression penalty, given like theta, with positive values; one
+        per batch may also be preceded by the intercept's penalty (otherwise
+        0). Default is None, which estimates it in each cluster from alpha;
+        -1 does the same.
+    sigma : float or array-like, optional
+        Kernel bandwidth for soft clustering, one value for all clusters or
+        one per cluster. Default is 0.1.
     nclust : int, optional
         Number of clusters. Default is min(N/30, 100).
     tau : float, optional
@@ -117,513 +228,234 @@ def run_harmony(
     max_iter_harmony : int, optional
         Maximum Harmony iterations. Default is 10.
     max_iter_kmeans : int, optional
-        Maximum k-means iterations per Harmony iteration. Default is 20.
+        Maximum k-means iterations per Harmony iteration. Default is 4.
     epsilon_cluster : float, optional
-        K-means convergence threshold. Default is 1e-5.
+        K-means convergence threshold. Default is 1e-3.
     epsilon_harmony : float, optional
-        Harmony convergence threshold. Default is 1e-4.
+        Harmony convergence threshold. Default is 1e-2.
     alpha : float, optional
-        Alpha parameter for lambda estimation (when lamb=-1). Default is 0.2.
+        Alpha parameter for lambda estimation. Default is 0.2.
+    batch_prop_cutoff : float, optional
+        Minimum batch proportion in a cluster for correction. Default is 1e-5.
     verbose : bool, optional
         Print progress messages. Default is True.
     random_state : int, optional
         Random seed for reproducibility. Default is 0.
-    device : str, optional
-        Device to use ('cpu', 'cuda', 'mps'). Default is auto-detect.
-        
+    ncores : int, optional
+        Number of threads, at most the number of CPUs this process may use
+        (its CPU affinity, where the platform reports it). Default is 0,
+        which uses one thread per physical core of those CPUs, since a
+        second thread per core (hyperthreading) adds little speed. In a
+        container limited by a CPU quota, set it explicitly. Results are the
+        same for any value.
+
     Returns
     -------
     Harmony
         Harmony object with corrected data in Z_corr attribute.
     """
-    import warnings as _warnings
-    # Handle deprecated/removed kwargs from old API
-    _removed = {'use_gpu', 'plot_convergence', 'reference_values',
-                'cluster_prior', 'cluster_fn'}
-    for k in list(kwargs):
-        if k in _removed:
-            _warnings.warn(
-                f"run_harmony parameter '{k}' is no longer supported and will be ignored.",
-                FutureWarning, stacklevel=2,
-            )
-            val = kwargs.pop(k)
-            if k == 'use_gpu' and device is None:
-                device = None if val else 'cpu'
-    if kwargs:
-        raise TypeError(
-            f"run_harmony got unexpected keyword arguments: {list(kwargs)}"
-        )
+    # Ensure data_mat is a proper numpy array (drop non-numeric columns)
+    if hasattr(data_mat, 'select_dtypes'):
+        data_mat = data_mat.select_dtypes(include=[np.number]).values
+    elif hasattr(data_mat, 'values'):
+        data_mat = data_mat.values
 
-    N = meta_data.shape[0]
-    if data_mat.shape[1] != N:
+    if hasattr(meta_data, 'shape'):
+        N = meta_data.shape[0]
+    else:
+        # dict-like: get length from first column
+        first_key = vars_use[0] if isinstance(vars_use, list) else vars_use
+        N = len(meta_data[first_key])
+    if data_mat.shape[1] == N:
+        pass
+    elif data_mat.shape[0] == N:
         data_mat = data_mat.T
-
-    assert data_mat.shape[1] == N, \
-       "data_mat and meta_data do not have the same number of cells" 
+    else:
+        raise ValueError(
+            f"data_mat has shape {data_mat.shape}, but meta_data has {N} cells. "
+            f"One dimension of data_mat must match the number of cells."
+        )
 
     if nclust is None:
         nclust = int(min(round(N / 30.0), 100))
 
-    if not isinstance(sigma, np.ndarray):
-        sigma = np.repeat(float(sigma), nclust)
+    sigma = np.asarray(sigma, dtype=np.float64)
+    if sigma.ndim == 0:
+        sigma = np.repeat(sigma, nclust)
 
     if isinstance(vars_use, str):
         vars_use = [vars_use]
 
-    # Create batch indicator matrix (one-hot encoded)
-    phi = pd.get_dummies(meta_data[vars_use]).to_numpy().T.astype(np.float32)
-    phi_n = meta_data[vars_use].describe().loc['unique'].to_numpy().astype(int)
+    # Build compact batch-of-cell index (n_covariates x N, int64).
+    # Passed directly to C++ — no sparse Phi construction needed.
+    batch_of_cell = np.empty((len(vars_use), N), dtype=np.int64)
+    phi_n = np.empty(len(vars_use), dtype=int)
+    offset = 0
+    for c, var in enumerate(vars_use):
+        codes, n_levels = _factorize(meta_data[var], f"meta_data[{var!r}]")
+        batch_of_cell[c] = codes + offset
+        phi_n[c] = n_levels
+        offset += n_levels
 
     # Theta handling - default is 2 (matches R package)
-    if theta is None:
-        theta = np.repeat([2] * len(phi_n), phi_n).astype(np.float32)
-    elif isinstance(theta, (float, int)):
-        theta = np.repeat([theta] * len(phi_n), phi_n).astype(np.float32)
-    elif len(theta) == len(phi_n):
-        theta = np.repeat([theta], phi_n).astype(np.float32)
-    else:
-        theta = np.asarray(theta, dtype=np.float32)
+    theta = _per_batch(2.0 if theta is None else theta, phi_n, "theta")
 
-    assert len(theta) == np.sum(phi_n), \
-        "each batch variable must have a theta"
-
-    # Lambda handling (matches R package)
-    lambda_estimation = False
-    if lamb is None:
-        lamb = np.repeat([1] * len(phi_n), phi_n).astype(np.float32)
-        lamb = np.insert(lamb, 0, 0).astype(np.float32)
-    elif np.isscalar(lamb) and lamb == -1:
-        lambda_estimation = True
+    # Lambda handling (matches R harmony2: NULL = auto-estimation). A single
+    # -1, also in a one-element list or array, selects estimation too.
+    lamb = None if lamb is None else _numbers(lamb, "lamb")
+    lambda_estimation = lamb is None or (lamb.size == 1 and lamb.reshape(-1)[0] == -1)
+    if lambda_estimation:
         lamb = np.zeros(1, dtype=np.float32)
-    elif isinstance(lamb, (float, int)):
-        lamb = np.repeat([lamb] * len(phi_n), phi_n).astype(np.float32)
-        lamb = np.insert(lamb, 0, 0).astype(np.float32)
-    elif len(lamb) == len(phi_n):
-        lamb = np.repeat([lamb], phi_n).astype(np.float32)
-        lamb = np.insert(lamb, 0, 0).astype(np.float32)
     else:
-        lamb = np.asarray(lamb, dtype=np.float32)
-        if len(lamb) == np.sum(phi_n):
-            lamb = np.insert(lamb, 0, 0).astype(np.float32)
+        # One value per batch, with the intercept's penalty (0) in front, or
+        # that full vector as given.
+        if lamb.ndim != 1 or len(lamb) != np.sum(phi_n) + 1:
+            other = f"the intercept's penalty and then one per batch ({np.sum(phi_n) + 1})"
+            lamb = np.insert(_per_batch(lamb, phi_n, "lamb", other), 0, 0)
+        if not np.all(np.isfinite(lamb)) or np.any(lamb < 0):
+            raise ValueError("lamb must be finite and not negative")
 
     # Number of items in each category
-    N_b = phi.sum(axis=1)
+    B = int(np.sum(phi_n))
+    N_b = np.bincount(batch_of_cell.ravel(), minlength=B).astype(np.float32)
     Pr_b = (N_b / N).astype(np.float32)
 
     if tau > 0:
         theta = theta * (1 - np.exp(-(N_b / (nclust * tau)) ** 2))
 
-    # Get device
-    device_obj = get_device(device)
-    use_mlx = (device_obj == "mlx")
-
     if verbose:
-        if use_mlx:
-            print(f"{EMOJI['gpu']} Using MLX Apple Silicon acceleration for Harmony")
-        elif isinstance(device_obj, torch.device) and device_obj.type == "cuda":
-            print(f"{EMOJI['gpu']} Using PyTorch CUDA acceleration for Harmony")
-        elif isinstance(device_obj, torch.device) and device_obj.type == "cpu":
-            print(f"{EMOJI['cpu']} Using NumPy CPU acceleration for Harmony")
+        logger.info("Running Harmony")
+        logger.info("  Parameters:")
+        logger.info(f"    max_iter_harmony: {max_iter_harmony}")
+        logger.info(f"    max_iter_kmeans: {max_iter_kmeans}")
+        logger.info(f"    epsilon_cluster: {epsilon_cluster}")
+        logger.info(f"    epsilon_harmony: {epsilon_harmony}")
+        logger.info(f"    nclust: {nclust}")
+        logger.info(f"    block_size: {block_size}")
+        if lambda_estimation:
+            logger.info(f"    lamb: dynamic (alpha={alpha})")
         else:
-            print(f"{EMOJI['gpu']} Using PyTorch {device_obj} acceleration for Harmony")
-        print(f"{Colors.CYAN}    Data: {data_mat.shape[0]} PCs × {N} cells{Colors.ENDC}")
-        print(f"{Colors.CYAN}    Batch variables: {vars_use}{Colors.ENDC}")
-        print(f"{Colors.CYAN}    Max iterations: {Colors.BOLD}{max_iter_harmony}{Colors.ENDC}")
-        print(f"{Colors.CYAN}    Convergence threshold: {Colors.BOLD}{epsilon_harmony}{Colors.ENDC}")
+            intercept = f" (intercept: {lamb[0]})" if lamb[0] else ""
+            logger.info(f"    lamb: {lamb[1:]}{intercept}")
+        logger.info(f"    theta: {theta}")
+        logger.info(f"    sigma: {sigma[:5]}..." if len(sigma) > 5 else f"    sigma: {sigma}")
+        logger.info(f"    verbose: {verbose}")
+        logger.info(f"    random_state: {random_state}")
+        logger.info(f"  Data: {data_mat.shape[0]} PCs × {N} cells")
+        logger.info(f"  Batch variables: {vars_use}")
 
-    # Set random seeds
-    np.random.seed(random_state)
-    torch.manual_seed(random_state)
+    # Prepare arrays for C++ backend: one row per cell
+    data_f64 = np.ascontiguousarray(data_mat.T, dtype=np.float64)
+    batch_of_cell_c = np.ascontiguousarray(batch_of_cell)
 
-    # Ensure data_mat is a proper numpy array
-    if hasattr(data_mat, 'values'):
-        data_mat = data_mat.values
-    data_mat = np.asarray(data_mat, dtype=np.float32)
-
-    _common_args = (
-        data_mat, phi, Pr_b, sigma.astype(np.float32),
-        theta, lamb, alpha, lambda_estimation,
-        max_iter_harmony, max_iter_kmeans,
-        epsilon_cluster, epsilon_harmony, nclust, block_size, verbose,
-        random_state,
-    )
-
-    if use_mlx:
-        from ._harmony_mlx import HarmonyMLX
-        ho = HarmonyMLX(*_common_args)
-    elif isinstance(device_obj, torch.device) and device_obj.type == "cpu":
-        from ._harmony_cpu import HarmonyCPU
-        ho = HarmonyCPU(*_common_args)
+    # Signal lambda estimation with sentinel [-1]
+    if lambda_estimation:
+        lamb_cpp = np.array([-1.0], dtype=np.float64)
     else:
-        ho = Harmony(*_common_args, device_obj)
+        lamb_cpp = lamb.astype(np.float64)
 
-    return ho
+    # ncores threads, or by default one per physical core, at most one per CPU
+    cpus = _available_cores()
+    n_threads = min(int(ncores) if ncores > 0 else _physical_cores() or cpus, cpus)
+
+    cpp_harmony = HarmonyCpp(
+        data_f64,
+        batch_of_cell_c,
+        Pr_b.astype(np.float64),
+        sigma.astype(np.float64),
+        theta.astype(np.float64),
+        lamb_cpp,
+        float(alpha),
+        max_iter_harmony,
+        max_iter_kmeans,
+        float(epsilon_cluster),
+        float(epsilon_harmony),
+        nclust,
+        float(block_size),
+        phi_n.tolist(),
+        float(batch_prop_cutoff),
+        verbose,
+        random_state if random_state is not None else 0,
+        n_threads,
+        logger.info,
+    )
+    return Harmony(cpp_harmony)
 
 
 class Harmony:
-    """Harmony class for batch effect correction using PyTorch.
-    
-    Supports CPU and GPU acceleration.
+    """Harmony result object.
+
+    Attributes
+    ----------
+    Z_corr : np.ndarray
+        Corrected embedding matrix (N x d).
+    Z_orig : np.ndarray
+        Original embedding matrix (N x d).
+    R : np.ndarray
+        Soft cluster assignment matrix (N x K).
+    Y : np.ndarray
+        Cluster centroids matrix (d x K).
+    K : int
+        Number of clusters.
+    objective_harmony : list
+        Harmony objective values per iteration.
+    objective_kmeans : list
+        K-means objective values.
+    kmeans_rounds : list
+        Number of k-means rounds per harmony iteration.
     """
-    
-    def __init__(
-            self, Z, Phi, Pr_b, sigma, theta, lamb, alpha, lambda_estimation,
-            max_iter_harmony, max_iter_kmeans, 
-            epsilon_kmeans, epsilon_harmony, K, block_size, verbose,
-            random_state, device
-    ):
-        self.device = device
-        
-        # Convert to PyTorch tensors on device
-        # Store with underscore prefix internally, expose as properties returning NumPy arrays
-        self._Z_corr = torch.tensor(Z, dtype=torch.float32, device=device)
-        self._Z_orig = torch.tensor(Z, dtype=torch.float32, device=device)
-        
-        # Simple L2 normalization
-        self._Z_cos = self._Z_orig / torch.linalg.norm(self._Z_orig, ord=2, dim=0)
-        
-        # Batch indicators
-        self._Phi = torch.tensor(Phi, dtype=torch.float32, device=device)
-        self._Pr_b = torch.tensor(Pr_b, dtype=torch.float32, device=device)
-        
-        self.N = self._Z_corr.shape[1]
-        self.B = Phi.shape[0]
-        self.d = self._Z_corr.shape[0]
-        
-        # Build batch index for fast ridge correction
-        self._batch_index = []
-        for b in range(self.B):
-            idx = torch.where(self._Phi[b, :] > 0)[0]
-            self._batch_index.append(idx)
-        
-        # Create Phi_moe with intercept
-        ones = torch.ones(1, self.N, dtype=torch.float32, device=device)
-        self._Phi_moe = torch.cat([ones, self._Phi], dim=0)
-        
-        self.window_size = 3
-        self.epsilon_kmeans = epsilon_kmeans
-        self.epsilon_harmony = epsilon_harmony
 
-        self._lamb = torch.tensor(lamb, dtype=torch.float32, device=device)
-        self.alpha = alpha
-        self.lambda_estimation = lambda_estimation
-        self._sigma = torch.tensor(sigma, dtype=torch.float32, device=device)
-        self.block_size = block_size
-        self.K = K
-        self.max_iter_harmony = max_iter_harmony
-        self.max_iter_kmeans = max_iter_kmeans
-        self.verbose = verbose
-        self._theta = torch.tensor(theta, dtype=torch.float32, device=device)
+    def __init__(self, cpp_harmony):
+        self._cpp = cpp_harmony
 
-        # Generator for reproducible block shuffling in update_R
-        self._rng = torch.Generator(device=device)
-        self._rng.manual_seed(random_state)
-
-        self.objective_harmony = []
-        self.objective_kmeans = []
-        self.objective_kmeans_dist = []
-        self.objective_kmeans_entropy = []
-        self.objective_kmeans_cross = []
-        self.kmeans_rounds = []
-
-        self.allocate_buffers()
-        self.init_cluster(random_state)
-        self.harmonize(self.max_iter_harmony, self.verbose)
-
-    # =========================================================================
-    # Properties - Return NumPy arrays for inspection and tutorials
-    # =========================================================================
-    
     @property
     def Z_corr(self):
-        """Corrected embedding matrix (N x d). Batch effects removed."""
-        return self._Z_corr.cpu().numpy().T
-    
+        """Corrected embedding matrix (N x d)."""
+        return self._cpp.Z_corr
+
     @property
     def Z_orig(self):
-        """Original embedding matrix (N x d). Input data before correction."""
-        return self._Z_orig.cpu().numpy().T
-    
+        """Original embedding matrix (N x d)."""
+        return self._cpp.Z_orig
+
     @property
     def Z_cos(self):
-        """L2-normalized embedding matrix (N x d). Used for clustering."""
-        return self._Z_cos.cpu().numpy().T
-    
+        """Corrected embedding matrix with each cell scaled to unit length (N x d).
+
+        These are the cosine-normalized coordinates that Harmony clusters on.
+        """
+        return self._cpp.Z_cos
+
     @property
     def R(self):
-        """Soft cluster assignment matrix (N x K). R[i,k] = P(cell i in cluster k)."""
-        return self._R.cpu().numpy().T
-    
+        """Soft cluster assignment matrix (N x K)."""
+        return self._cpp.R
+
     @property
     def Y(self):
-        """Cluster centroids matrix (d x K). Columns are cluster centers."""
-        return self._Y.cpu().numpy()
-    
+        """Cluster centroids matrix (d x K)."""
+        return self._cpp.Y
+
     @property
-    def O(self):
-        """Observed batch-cluster counts (K x B). O[k,b] = sum of R[k,:] for batch b."""
-        return self._O.cpu().numpy()
-    
+    def K(self):
+        """Number of clusters."""
+        return self._cpp.K
+
     @property
-    def E(self):
-        """Expected batch-cluster counts (K x B). E[k,b] = cluster_size[k] * batch_proportion[b]."""
-        return self._E.cpu().numpy()
-    
+    def objective_harmony(self):
+        """Harmony objective values per iteration."""
+        return self._cpp.objective_harmony
+
     @property
-    def Phi(self):
-        """Batch indicator matrix (N x B). One-hot encoding of batch membership."""
-        return self._Phi.cpu().numpy().T
-    
+    def objective_kmeans(self):
+        """K-means objective values."""
+        return self._cpp.objective_kmeans
+
     @property
-    def Phi_moe(self):
-        """Batch indicator with intercept (N x (B+1)). First column is all ones."""
-        return self._Phi_moe.cpu().numpy().T
-    
-    @property
-    def Pr_b(self):
-        """Batch proportions (B,). Pr_b[b] = cells in batch b / total cells."""
-        return self._Pr_b.cpu().numpy()
-    
-    @property
-    def theta(self):
-        """Diversity penalty parameters (B,). Higher = more mixing encouraged."""
-        return self._theta.cpu().numpy()
-    
-    @property
-    def sigma(self):
-        """Clustering bandwidth parameters (K,). Soft assignment kernel width."""
-        return self._sigma.cpu().numpy()
-    
-    @property 
-    def lamb(self):
-        """Ridge regression penalty ((B+1),). Regularization for batch correction."""
-        return self._lamb.cpu().numpy()
+    def kmeans_rounds(self):
+        """Number of k-means rounds per harmony iteration."""
+        return self._cpp.kmeans_rounds
 
     def result(self):
         """Return corrected data as NumPy array."""
-        return self._Z_corr.cpu().numpy().T
-
-    def allocate_buffers(self):
-        self._scale_dist = torch.zeros((self.K, self.N), dtype=torch.float32, device=self.device)
-        self._dist_mat = torch.zeros((self.K, self.N), dtype=torch.float32, device=self.device)
-        self._O = torch.zeros((self.K, self.B), dtype=torch.float32, device=self.device)
-        self._E = torch.zeros((self.K, self.B), dtype=torch.float32, device=self.device)
-        self._R = torch.zeros((self.K, self.N), dtype=torch.float32, device=self.device)
-        self._Y = torch.zeros((self.d, self.K), dtype=torch.float32, device=self.device)
-
-    def init_cluster(self, random_state):
-        if self.verbose:
-            print(f"{Colors.CYAN}    Initializing centroids (K={self.K}) ...{Colors.ENDC}", end=" ", flush=True)
-        Z_cos_np = self._Z_cos.cpu().numpy()
-        model = KMeans(n_clusters=self.K, init='k-means++',
-                       n_init=1, max_iter=25, random_state=random_state)
-        model.fit(Z_cos_np.T)
-        self._Y = torch.tensor(model.cluster_centers_.T, dtype=torch.float32, device=self.device)
-        if self.verbose:
-            print("done")
-        
-        # Normalize centroids
-        self._Y = self._Y / torch.linalg.norm(self._Y, ord=2, dim=0)
-        
-        # Compute distance matrix: dist = 2 * (1 - Y.T @ Z_cos)
-        self._dist_mat = 2 * (1 - self._Y.T @ self._Z_cos)
-        
-        # Compute R
-        self._R = -self._dist_mat / self._sigma[:, None]
-        self._R = torch.exp(self._R)
-        self._R = self._R / self._R.sum(dim=0)
-        
-        # Batch diversity statistics
-        self._E = torch.outer(self._R.sum(dim=1), self._Pr_b)
-        self._O = self._R @ self._Phi.T
-        
-        self.compute_objective()
-        self.objective_harmony.append(self.objective_kmeans[-1])
-
-    def compute_objective(self):
-        kmeans_error = torch.sum(self._R * self._dist_mat).item()
-        _entropy = torch.sum(safe_entropy_torch(self._R) * self._sigma[:, None]).item()
-        # Cross-entropy: R package formula with +1 smoothing to avoid log(0)
-        R_sigma = self._R * self._sigma[:, None]
-        theta_log = self._theta.unsqueeze(0).expand(self.K, -1) * torch.log((self._O + 1) / (self._E + 1))
-        _cross_entropy = torch.sum(R_sigma * (theta_log @ self._Phi)).item()
-        self.objective_kmeans.append(kmeans_error + _entropy + _cross_entropy)
-        self.objective_kmeans_dist.append(kmeans_error)
-        self.objective_kmeans_entropy.append(_entropy)
-        self.objective_kmeans_cross.append(_cross_entropy)
-
-    def harmonize(self, iter_harmony=10, verbose=True):
-        converged = False
-        if verbose:
-            print(f"{EMOJI['start']} [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Running Harmony integration...")
-
-        pbar = tqdm(range(1, iter_harmony + 1), desc="Harmony iterations", disable=not verbose)
-        for i in pbar:
-            self.cluster()
-            self.moe_correct_ridge()
-
-            converged = self.check_convergence(1)
-            if verbose:
-                pbar.set_description(f"Harmony iteration {i}/{iter_harmony}")
-            if converged:
-                if verbose:
-                    pbar.set_description(f"Harmony converged after {i} iterations")
-                    print(f"\n{EMOJI['done']} Harmony converged after {i} iteration{'s' if i > 1 else ''}")
-                break
-        pbar.close()
-
-        if verbose and not converged:
-            print(f"{EMOJI['warning']} Harmony stopped before convergence after {iter_harmony} iterations")
-
-    def cluster(self):
-        self._dist_mat = 2 * (1 - self._Y.T @ self._Z_cos)
-        
-        rounds = 0
-        for i in range(self.max_iter_kmeans):
-            # Update Y
-            self._Y = self._Z_cos @ self._R.T
-            self._Y = self._Y / torch.linalg.norm(self._Y, ord=2, dim=0)
-            
-            # Update distance matrix
-            self._dist_mat = 2 * (1 - self._Y.T @ self._Z_cos)
-            
-            # Update R
-            self.update_R()
-            
-            # Compute objective and check convergence
-            self.compute_objective()
-            
-            if i > self.window_size:
-                if self.check_convergence(0):
-                    rounds = i + 1
-                    break
-            rounds = i + 1
-            
-        self.kmeans_rounds.append(rounds)
-        self.objective_harmony.append(self.objective_kmeans[-1])
-
-    def update_R(self):
-        # Compute scaled distances
-        self._scale_dist = -self._dist_mat / self._sigma[:, None]
-        self._scale_dist = torch.exp(self._scale_dist)
-        self._scale_dist = self._scale_dist / self._scale_dist.sum(dim=0)
-        
-        # Reproducible shuffled update order
-        update_order = torch.randperm(self.N, device=self.device, generator=self._rng)
-        
-        # Process in blocks
-        n_blocks = int(np.ceil(1.0 / self.block_size))
-        cells_per_block = int(self.N * self.block_size)
-        
-        # Permute matrices
-        R_perm = self._R[:, update_order]
-        scale_perm = self._scale_dist[:, update_order]
-        Phi_perm = self._Phi[:, update_order]
-        
-        for blk in range(n_blocks):
-            idx_min = blk * cells_per_block
-            idx_max = self.N if blk == n_blocks - 1 else (blk + 1) * cells_per_block
-            
-            R_block = R_perm[:, idx_min:idx_max]
-            scale_block = scale_perm[:, idx_min:idx_max]
-            Phi_block = Phi_perm[:, idx_min:idx_max]
-            
-            # Remove cells from statistics
-            self._E -= torch.outer(R_block.sum(dim=1), self._Pr_b)
-            self._O -= R_block @ Phi_block.T
-            
-            # Recompute R for this block (R package formula) with numerical stability
-            O_E_sum = self._O + self._E
-            O_E_sum = torch.clamp(O_E_sum, min=1e-8)
-            ratio = self._E / O_E_sum
-            ratio = torch.clamp(ratio, min=1e-8, max=1.0)
-            ratio_powered = harmony_pow_torch(ratio, self._theta)
-            R_block_new = scale_block * (ratio_powered @ Phi_block)
-            R_block_sum = R_block_new.sum(dim=0)
-            R_block_sum = torch.clamp(R_block_sum, min=1e-8)
-            R_block_new = R_block_new / R_block_sum
-            
-            # Put cells back
-            self._E += torch.outer(R_block_new.sum(dim=1), self._Pr_b)
-            self._O += R_block_new @ Phi_block.T
-            
-            R_perm[:, idx_min:idx_max] = R_block_new
-        
-        # Restore original order
-        inverse_order = torch.argsort(update_order)
-        self._R = R_perm[:, inverse_order]
-
-    def check_convergence(self, i_type):
-        if i_type == 0:
-            if len(self.objective_kmeans) <= self.window_size + 1:
-                return False
-            
-            w = self.window_size
-            obj_old = sum(self.objective_kmeans[-w-1:-1])
-            obj_new = sum(self.objective_kmeans[-w:])
-            if abs(obj_old) < 1e-10:
-                return True
-            return abs(obj_old - obj_new) / abs(obj_old) < self.epsilon_kmeans
-        
-        if i_type == 1:
-            if len(self.objective_harmony) < 2:
-                return False
-            
-            obj_old = self.objective_harmony[-2]
-            obj_new = self.objective_harmony[-1]
-            if abs(obj_old) < 1e-10:
-                return True
-            return (obj_old - obj_new) / abs(obj_old) < self.epsilon_harmony
-        
-        return True
-
-    def moe_correct_ridge(self):
-        """Ridge regression correction for batch effects."""
-        self._Z_corr = self._Z_orig.clone()
-        
-        for k in range(self.K):
-            # Compute lambda if estimating
-            if self.lambda_estimation:
-                lamb_vec = find_lambda_torch(self.alpha, self._E[k, :], self.device)
-            else:
-                lamb_vec = self._lamb
-            
-            # Phi_Rk = Phi_moe scaled by R[k,:]
-            Phi_Rk = self._Phi_moe * self._R[k, :]
-            
-            # Compute covariance
-            cov_mat = Phi_Rk @ self._Phi_moe.T + torch.diag(lamb_vec)
-            
-            # Invert (with fallback for near-singular matrices)
-            try:
-                inv_cov = torch.linalg.inv(cov_mat)
-            except torch.linalg.LinAlgError:
-                inv_cov = torch.linalg.pinv(cov_mat)
-            
-            # W = inv(Phi_Rk @ Phi_moe.T + diag(lamb)) @ Phi_Rk @ Z_orig.T
-            W = inv_cov @ Phi_Rk @ self._Z_orig.T
-            
-            W[0, :] = 0  # Do not remove intercept
-            self._Z_corr = self._Z_corr - W.T @ Phi_Rk
-        
-        # Update Z_cos
-        self._Z_cos = self._Z_corr / torch.linalg.norm(self._Z_corr, ord=2, dim=0)
-
-
-def safe_entropy_torch(x):
-    """Compute x * log(x), returning 0 where x is 0 or negative."""
-    result = x * torch.log(x)
-    result = torch.where(torch.isfinite(result), result, torch.zeros_like(result))
-    return result
-
-
-def harmony_pow_torch(A, T):
-    """Element-wise power with per-column exponents: A^T broadcast."""
-    return torch.pow(A, T.unsqueeze(0))
-
-
-def find_lambda_torch(alpha, cluster_E, device):
-    """Compute dynamic lambda based on cluster expected counts."""
-    lamb = torch.zeros(len(cluster_E) + 1, dtype=torch.float32, device=device)
-    lamb[1:] = cluster_E * alpha
-    return lamb
+        return self._cpp.Z_corr

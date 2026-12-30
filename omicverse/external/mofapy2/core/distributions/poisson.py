@@ -1,8 +1,10 @@
 import numpy as np
+import scipy as s
+import scipy.stats as stats
 import math
 from .basic_distributions import Distribution
 
-from ..utils import *
+from ...core.utils import *
 
 
 class Poisson(Distribution):

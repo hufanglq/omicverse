@@ -60,9 +60,9 @@ def plot_tensor_single(adata, adata_aggr = None, state = 'joint',
             velo[cell_id_filtered,:,:] = 0
     adata_aggr_copy = adata_aggr.copy()
     adata_copy = adata.copy()
-    adata_aggr = adata_aggr_copy[:,adata_aggr.uns['gene_subset']]
+    adata_aggr = adata_aggr_copy[:,adata_aggr.uns['gene_subset']].copy()
     gene_select = [x in adata.uns['gene_subset'] for x in adata.var_names]
-    adata = adata_copy[:,gene_select]
+    adata = adata_copy[:,gene_select].copy()
     #print(adata)
         
     if state == 'spliced':

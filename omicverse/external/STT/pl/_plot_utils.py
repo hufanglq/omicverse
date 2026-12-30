@@ -37,7 +37,8 @@ def plot_top_genes(adata, top_genes = 6, ncols = 2, figsize = (8,8), color_map =
     
     Returns
     -------
-    None, but plots the top multi-stable genes in U-S planes
+    matplotlib.axes.Axes
+        Axes of the last subplot (the ``top_genes``-th gene by ``r2_test``).
     
     """
     import scvelo as scv
@@ -331,9 +332,10 @@ def infer_lineage(sc_object,si=0,sf=1,method = 'MPFT',
     
     Returns 
     -------
-    None
+    matplotlib.axes.Axes
+        Axes holding the lineage network (the ``ax`` passed in, if any).
     """
-    import pyemma.msm as msm
+    from . import _deeptime_compat as msm
     K = sc_object.obsm['rho'].shape[1]
     centers = sc_object.uns['land_out']['cluster_centers']
 
@@ -373,7 +375,7 @@ def infer_lineage(sc_object,si=0,sf=1,method = 'MPFT',
         
         if isinstance(sf,int):
             sf = list(map(int, str(sf)))
-        import pyemma.msm as msm
+        from . import _deeptime_compat as msm
         
         tpt = msm.tpt(M, si, sf)
         Fsub = tpt.major_flux(fraction=flux_fraction)

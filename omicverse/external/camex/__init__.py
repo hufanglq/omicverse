@@ -45,6 +45,9 @@ integration embedding in ``.obsm['X_CAMEX_Integration']`` and ``species`` /
 ``batch`` in ``.obs``.
 """
 
+# --- vendored copy metadata (added by omicverse vendor-sync) -------------
+__vendored_from__ = "github:zhanglabtools/CAMEX@v0.0.1"
+
 __all__ = ["run_camex", "Dataset", "Trainer"]
 
 

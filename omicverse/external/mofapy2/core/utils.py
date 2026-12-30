@@ -2,7 +2,10 @@ from __future__ import division
 from time import sleep
 
 import numpy as np
+import pandas as pd
 import numpy.ma as ma
+import os
+import h5py
 
 from sys import platform
 from sklearn.utils.validation import check_array
@@ -44,7 +47,7 @@ def fast_dot(A, B):
 
 
 def dotd(A, B, out=None):
-    """Diagonal of :math:`\mathrm A\mathrm B^\intercal`.
+    r"""Diagonal of :math:`\mathrm A\mathrm B^\intercal`.
     If ``A`` is :math:`n\times p` and ``B`` is :math:`p\times n`, it is done in :math:`O(pn)`.
     Args:
         A (array_like): Left matrix.

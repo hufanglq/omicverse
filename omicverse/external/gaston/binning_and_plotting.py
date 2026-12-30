@@ -157,7 +157,7 @@ def plot_gene_pwlinear(gene_name, pw_fit_dict, gaston_labels, gaston_isodepth, b
     
     gene_labels_idx=binning_output['gene_labels_idx']
     if gene_name in gene_labels_idx:
-        gene=np.where(gene_labels_idx==gene_name)[0]
+        gene=int(np.where(gene_labels_idx==gene_name)[0][0])
     else:
         umi_threshold=binning_output['umi_threshold']
         raise ValueError(f'gene does not have UMI count above threshold {umi_threshold}')
@@ -285,7 +285,7 @@ def save_values(values_dict, filename):
 def get_gene_plot_values(gene_name, binning_output, offset=10**6):
     gene_labels_idx=binning_output['gene_labels_idx']
     if gene_name in gene_labels_idx:
-        gene=np.where(gene_labels_idx==gene_name)[0]
+        gene=int(np.where(gene_labels_idx==gene_name)[0][0])
     else:
         umi_threshold=binning_output['umi_threshold']
         raise ValueError(f'gene does not have UMI count above threshold {umi_threshold}')
@@ -321,7 +321,7 @@ def plot_gene_raw(gene_name, gene_labels, counts_mat, coords_mat,
 
     if rotate is not None:
         coords_mat=rotate_by_theta(coords_mat,rotate)
-    gene_idx=np.where(gene_labels==gene_name)[0]
+    gene_idx=int(np.where(gene_labels==gene_name)[0][0])
 
     exposure = np.sum(counts_mat, axis=1, keepdims=False)
     raw_expression = np.squeeze(counts_mat[:, gene_idx])
@@ -359,7 +359,7 @@ def plot_gene_function(gene_name, coords_mat, pw_fit_dict, gaston_labels, gaston
     
     slope_mat, intercept_mat, _, _ = pw_fit_dict['all_cell_types']
     if gene_name in binning_output['gene_labels_idx']:
-        gene=np.where(gene_labels_idx==gene_name)[0]
+        gene=int(np.where(gene_labels_idx==gene_name)[0][0])
 
     outputs = np.zeros(gaston_isodepth.shape[0])
     for i in range(gaston_isodepth.shape[0]):

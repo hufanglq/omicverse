@@ -16,6 +16,7 @@ from .local_stats_pairs import compute_hs_pairs, compute_hs_pairs_centered_cond
 
 from . import modules
 from .plots import local_correlation_plot, local_correlation_plot_marsilea, MARSILEA_AVAILABLE
+from .gpu import is_gpu_available
 from tqdm import tqdm
 
 
@@ -29,6 +30,7 @@ class Hotspot:
         distances_obsp_key=None,
         tree=None,
         umi_counts_obs_key=None,
+        use_gpu=False,
     ):
         """Initialize a Hotspot object for analysis
 
@@ -166,6 +168,14 @@ class Hotspot:
         self.linkage = None
         self.module_scores = None
 
+        if use_gpu:
+            if not is_gpu_available():
+                raise RuntimeError(
+                    "use_gpu=True but GPU is not available. "
+                    "Ensure CuPy is installed and a CUDA GPU is present."
+                )
+        self.use_gpu = use_gpu
+
     @classmethod
     def legacy_init(
         cls,
@@ -175,6 +185,7 @@ class Hotspot:
         distances=None,
         tree=None,
         umi_counts=None,
+        use_gpu=False,
     ):
         """
         Initialize a Hotspot object for analysis using legacy method
@@ -416,6 +427,7 @@ class Hotspot:
             genes=self.adata.var_names,
             centered=True,
             jobs=jobs,
+            use_gpu=getattr(self, "use_gpu", False),
         )
 
         self.results = results
@@ -486,6 +498,7 @@ class Hotspot:
             self.umi_counts,
             self.model,
             jobs=jobs,
+            use_gpu=getattr(self, "use_gpu", False),
         )
 
         self.local_correlation_c = lc

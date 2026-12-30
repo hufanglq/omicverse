@@ -507,7 +507,7 @@ class LDA_topic(object):
         self._apply_torch_compatibility_fix()
         
         try:
-            import mira
+            from ..external import mira
             mira_install=True
             print('mira have been install version:',mira.__version__)
         except ImportError:
@@ -516,7 +516,7 @@ class LDA_topic(object):
                 `pip install mira-multiome`.'"""
             )
         if mira_install==True:
-            global_imports("mira")
+            globals()['mira'] = mira
         self.adata=adata
         self.model = mira.topics.make_model(
             adata.n_obs, adata.n_vars, # helps MIRA choose reasonable values for some hyperparameters which are not tuned.

@@ -13,6 +13,7 @@ TO-DO:
 - Sanity checks on setter and getter functions
 """
 
+import scipy as s
 import numpy as np
 
 # from mofapy2.config import settings

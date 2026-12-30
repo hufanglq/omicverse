@@ -337,9 +337,9 @@ def biomarker_panel(
             est = RandomForestClassifier(random_state=seed, n_estimators=200)
             grid = {"clf__max_depth": [3, 5, None]}
         elif cls_name == "lr":
-            est = LogisticRegression(penalty="l2", solver="lbfgs",
+            est = LogisticRegression(l1_ratio=0, solver="lbfgs",
                                      max_iter=500, random_state=seed)
-            grid = {"clf__C": [0.01, 0.1, 1.0, 10.0]}
+            grid = {"clf__alpha": [100.0, 10.0, 1.0, 0.1]}
         elif cls_name == "svm":
             est = SVC(kernel="rbf", probability=True, random_state=seed)
             grid = {"clf__C": [0.1, 1.0, 10.0]}

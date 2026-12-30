@@ -23,22 +23,12 @@ custom_colors_rgb = [tuple(float(int(h.lstrip('#')[i:i + 2], 16)) / 255 for i in
 custom_colors_rgba = [tuple(list(rgb) + [1.0]) for rgb in custom_colors_rgb]
 blackish = '#%02x%02x%02x' % (35, 31, 32)
 blackish = (0.08578431372549018, 0.08578428015768168, 0.11935208866155156, 1.0)
-
-# omicverse: matplotlib removed cm.get_cmap in 3.9; matplotlib.colormaps is
-# the supported lookup from 3.5 onwards.
-def _get_cmap(name):
-    import matplotlib
-    try:
-        return matplotlib.colormaps[name]
-    except (AttributeError, KeyError):
-        return cm.get_cmap(name)
-
-grey_cmap = _get_cmap('gray')
+grey_cmap = plt.get_cmap('gray')
 grey = grey_cmap(0.7)
-# celltype_colors = _get_cmap('tab10')
-other_colors = _get_cmap('tab20')
-# gradient_colors = _get_cmap('terrain')
-gradient_colors = _get_cmap('viridis')
+# celltype_colors = plt.get_cmap('tab10')
+other_colors = plt.get_cmap('tab20')
+# gradient_colors = plt.get_cmap('terrain')
+gradient_colors = plt.get_cmap('viridis')
 
 import logging
 FORMAT = '%(asctime)s %(funcName)s %(levelname)s %(message)s'
@@ -63,7 +53,7 @@ class Run_Configs:
         pars_defaults = {'step': 'all',
                          'dataset': 'new_dataset',
                          'data_folder': None,
-                         'filenames_data': 'delta.txt,d_delta.txt',
+                         'filenames_data': 'features.txt,standard_deviations.txt',
                          'results_folder': None,
                          'verbose': True,
                          'input_is_sanity_output': True,
@@ -80,7 +70,7 @@ class Run_Configs:
                          'skip_nnn_reordering': False,
                          'skip_reorder_edges': False,
                          'pickup_intermediate': False,
-                         'tmp_folder': None,
+                         'tmp_folder': '',
                          'spr_strategy': 'large_tree'}
 
         if create_empty_configs:
@@ -99,7 +89,7 @@ class Run_Configs:
                   "'bonsai/config_template_do_not_change/config_template.yaml' "
                   "and insert the correct configuration there.\n"
                   "Then add the path to this YAML-file in the '--config_filepath' parameters")
-            exit()
+            exit(1)
 
         for label in pars_defaults:
             if (label in self.config_yaml) and (self.config_yaml[label] is not None):
@@ -238,16 +228,16 @@ def get_celltype_colors(n_celltypes, colortype=None, gradientType='hsv'):
         #             "GMP-C": col_GMPC
         #             }
     elif (colortype is None) and (n_celltypes < 10):
-        celltype_colors = _get_cmap('tab10')
+        celltype_colors = plt.get_cmap('tab10')
     elif (colortype is None) and (n_celltypes < 20):
-        celltype_colors = _get_cmap('tab20')
+        celltype_colors = plt.get_cmap('tab20')
     elif colortype == 'offOn':
-        tab10 = _get_cmap('tab10')
+        tab10 = plt.get_cmap('tab10')
         two_colors = tab10([1, 2])
         two_colors[1, :] = grey_cmap(0.5)
         celltype_colors = ListedColormap(two_colors)
     else:
-        gradient = _get_cmap(gradientType)
+        gradient = plt.get_cmap(gradientType)
         celltype_colors = ListedColormap(gradient(np.linspace(0, 1, n_celltypes)))
     return celltype_colors
 
@@ -296,17 +286,19 @@ def invert_coords_poincare(coords, origin=np.zeros(2), zoom=1, no_transform=Fals
 
 
 # Should go to tree vis file
-def pause_anim(t):  # This is taken from plt.pause(...), but without unnecessary
-    # stuff. Note that the time module should be previously imported.
-    # Again, this use the controversial event_loop of Matplotlib.
-    backend = plt.rcParams['backend']
-    if backend in plt._interactive_bk:
-        figManager = plt._pylab_helpers.Gcf.get_active()
-        if figManager is not None:
-            figManager.canvas.start_event_loop(t)
-            return
-    else:
-        time.sleep(t)
+# pause_anim is not used anywhere, so it is commented out to prevent bugs (see issue #98).
+# It no longer works with recent matplotlib versions.
+# def pause_anim(t):  # This is taken from plt.pause(...), but without unnecessary
+#     # stuff. Note that the time module should be previously imported.
+#     # Again, this use the controversial event_loop of Matplotlib.
+#     backend = plt.rcParams['backend']
+#     if backend in plt._interactive_bk:
+#         figManager = plt._pylab_helpers.Gcf.get_active()
+#         if figManager is not None:
+#             figManager.canvas.start_event_loop(t)
+#             return
+#     else:
+#         time.sleep(t)
 
 
 # Should go to tree vis file
@@ -449,53 +441,53 @@ def checkGrad(funGrad, coords, args, dx=1e-6, dims=None):
     return deviations, relDeviations
 
 
-# Used
-def hierarchy_to_newick(pathToMerger, clustIds, pathToOutput):
-    """
-    Function for getting a newick string from a hierarchy DataFrame.
-    Parameters
-    ----------
-    Returns
-    -------
-    newick_string : str
-        string of cluster hierarchy in Newick format
-    """
-    import pandas as pd
-    mergers_df = pd.read_csv(pathToMerger, names=['cluster_new', 'cluster_old', 'dist1', 'dist2'], delimiter=' ')
+# hierarchy_to_newick is not used anywhere, so it is commented out to prevent bugs (see issue #98).
+# def hierarchy_to_newick(pathToMerger, clustIds, pathToOutput):
+#     """
+#     Function for getting a newick string from a hierarchy DataFrame.
+#     Parameters
+#     ----------
+#     Returns
+#     -------
+#     newick_string : str
+#         string of cluster hierarchy in Newick format
+#     """
+#     import pandas as pd
+#     mergers_df = pd.read_csv(pathToMerger, names=['cluster_new', 'cluster_old', 'dist1', 'dist2'], delimiter=' ')
 
-    cluster_string_dict = {}
-    # cluster_distance = {c: min_distance for c in cluster_names}
-    for cInd, cId in enumerate(clustIds):
-        cluster_string = f'C{cId}'
-        cluster_string_dict[cInd] = cluster_string
+#     cluster_string_dict = {}
+#     # cluster_distance = {c: min_distance for c in cluster_names}
+#     for cInd, cId in enumerate(clustIds):
+#         cluster_string = f'C{cId}'
+#         cluster_string_dict[cInd] = cluster_string
 
-    c_low = min(cluster_string_dict.keys())
+#     c_low = min(cluster_string_dict.keys())
 
-    # if distance:
-    #     distances = np.cumsum(np.where((hierarchy_df.delta_LL >= 0), 1, -hierarchy_df.delta_LL + 1))
+#     # if distance:
+#     #     distances = np.cumsum(np.where((hierarchy_df.delta_LL >= 0), 1, -hierarchy_df.delta_LL + 1))
 
-    # use index i instead of step in case hierarchy_df.index is non-standard
-    i = mergers_df.shape[0] - 1
-    for step, row in mergers_df.iterrows():
-        c_old = row.cluster_old
-        c_new = row.cluster_new
-        s_old = cluster_string_dict[c_old]
-        s_new = cluster_string_dict[c_new]
+#     # use index i instead of step in case hierarchy_df.index is non-standard
+#     i = mergers_df.shape[0] - 1
+#     for step, row in mergers_df.iterrows():
+#         c_old = row.cluster_old
+#         c_new = row.cluster_new
+#         s_old = cluster_string_dict[c_old]
+#         s_new = cluster_string_dict[c_new]
 
-        # d = distances[-i - 1]
-        d_old = row[2]
-        d_new = row[3]
-        cluster_string_new = f'({s_new}:{d_new},{s_old}:{d_old})I{i}'
+#         # d = distances[-i - 1]
+#         d_old = row['dist1']
+#         d_new = row['dist2']
+#         cluster_string_new = f'({s_new}:{d_new},{s_old}:{d_old})I{i}'
 
-        cluster_string_dict[c_new] = cluster_string_new
-        del cluster_string_dict[c_old]
-        # del cluster_distance[c_old]
+#         cluster_string_dict[c_new] = cluster_string_new
+#         del cluster_string_dict[c_old]
+#         # del cluster_distance[c_old]
 
-        i -= 1
+#         i -= 1
 
-    newick_string = cluster_string_dict[c_new] + ';'
-    with open(pathToOutput, 'w') as f:
-        f.write("%s" % newick_string)
+#     newick_string = cluster_string_dict[c_new] + ';'
+#     with open(pathToOutput, 'w') as f:
+#         f.write("%s" % newick_string)
 
 
 # Should go to tree vis file
@@ -959,16 +951,16 @@ def remove_tree_folders(tree_folder, removeDir=False, notRemove=None, base=None)
     if removeDir and empty:
         try:
             shutil.rmtree(tree_folder)
-        except FileNotFoundError or OSError:
-            mp_print("Process %d: Apparently, folder %s was already removed." % (
-                mpi_wrapper.get_process_rank(), tree_folder), ALL_RANKS=True)
+        except (FileNotFoundError, OSError) as e:
+            mp_print("Process %d: Apparently, folder %s was already removed. Error: %s" % (
+                mpi_wrapper.get_process_rank(), tree_folder, str(e)), ALL_RANKS=True)
 
 
 def remove_folder(folder_path):
     try:
         shutil.rmtree(folder_path)
-    except FileNotFoundError or OSError:
-        mp_print("Apparently, folder %s was already removed." % folder_path)
+    except (FileNotFoundError, OSError) as e:
+        mp_print("Apparently, folder %s was already removed. Error: %s" % (folder_path, str(e)))
 
 
 def empty_folder(folder_path):
@@ -996,9 +988,9 @@ def removePickledTrees(pickleFolder, removeDir=False, notRemove=None, base=None)
             for intFile in os.listdir(pickleFolder):
                 os.remove(os.path.join(pickleFolder, intFile))
             os.rmdir(pickleFolder)
-        except FileNotFoundError or OSError:
-            mp_print("Process %d: Apparently, folder %s was already removed." % (
-                mpi_wrapper.get_process_rank(), pickleFolder))
+        except (FileNotFoundError, OSError) as e:
+            mp_print("Process %d: Apparently, folder %s was already removed. Error: %s" % (
+                mpi_wrapper.get_process_rank(), pickleFolder, str(e)))
 
 
 def recursionWrap(fun, *args, **kwargs):
@@ -1066,6 +1058,23 @@ def is_numeric(value):
         return True
     except ValueError:
         return False
+
+
+# Characters in the column names of annotation-files that are replaced by an underscore. The names end up in
+# file names and in the keys of the HDF-file of Bonsai-scout, so that especially the path separators cannot be kept.
+ANNOTATION_NAME_UNSAFE_CHARS = (' ', '-', '.', '/', '\\')
+
+
+def sanitise_annotation_name(name):
+    """
+    Makes the column name of an annotation-file safe to use in annotation-IDs, file names and HDF-keys.
+    :param name: Column name as it was read from the header of the annotation-file.
+    :return: The name as a string, in which spaces, dashes, dots, slashes and backslashes are replaced by underscores.
+    """
+    name = str(name)
+    for unsafe_char in ANNOTATION_NAME_UNSAFE_CHARS:
+        name = name.replace(unsafe_char, '_')
+    return name
 
 
 # Kruskal's algorithm in Python
@@ -1177,6 +1186,287 @@ def write_ids(filepath, ids_list):
     with open(filepath, 'w') as f:
         for ID in ids_list:
             f.write("%s\n" % ID)
+
+
+# From version 2.0 onwards, Sanity writes a 'sanity_command.txt'-file into its output-folder. Its header-lines record
+# the Sanity-version and the method that was used to estimate the gene-variances, which together tell us which
+# output-files Sanity has written.
+SANITY_COMMAND_FILENAME = 'sanity_command.txt'
+SANITY_MINIMUM_VERSION = (2, 0, 0)
+# Before version 2.0, Sanity had to be run with the '-max_v'-argument, which gave the estimates at the
+# maximum-likelihood gene-variance a '_vmax'-suffix. From version 2.0 onwards the method is chosen with the
+# '-v_m'-argument and the output-files always carry the plain names.
+SANITY_LEGACY_FILENAMES = {'means': 'delta_vmax.txt', 'stds': 'd_delta_vmax.txt',
+                           'gene_variances': 'variance_vmax.txt', 'gene_means': 'mu_vmax.txt'}
+SANITY_FILENAMES = {'means': 'delta.txt', 'stds': 'd_delta.txt',
+                    'gene_variances': 'variance.txt', 'gene_means': 'mu.txt'}
+# From version 3.0 onwards, Sanity names every file after what it holds, and Bonsai reads the measurement LTQs: the
+# posterior with Sanity's prior already divided out, exactly, by Sanity itself. Nothing is divided out by Bonsai for
+# these files, and their values are absolute log-transcription-quotients instead of deviations from the gene-mean.
+# Sanity's '--bonsai-output-mode' writes them as NPY-files; without it, '--ltq-estimate measured' or 'both' writes
+# the same files as text, with a header-line of cell-IDs and the gene-ID as first column.
+SANITY_MEASUREMENT_VERSION = (3, 0, 0)
+SANITY_MEASUREMENT_FILENAMES = {'means': 'ltqs_measurement_approx.txt',
+                                'stds': 'ltqs_measurement_approx_error_bars.txt',
+                                'gene_variances': 'gene_variances.txt', 'gene_means': 'gene_means.txt'}
+SANITY_MEASUREMENT_NPY_FILENAMES = {'means': 'ltqs_measurement_approx.npy',
+                                    'stds': 'ltqs_measurement_approx_error_bars.npy',
+                                    'gene_variances': 'gene_variances.npy', 'gene_means': 'gene_means.npy'}
+# Sanity 3.0 also writes the signal-to-noise ratio of every gene: the root-mean-square over the cells of the deviation
+# of the posterior LTQ from the gene-mean, in units of its posterior error-bar. When this file is there, Bonsai applies
+# its zscore-cutoff to it, instead of calculating a signal-to-noise ratio from the measurement LTQs itself. The first
+# outputs of Sanity 3.0 did not hold this file yet; for those Bonsai still calculates the ratio itself.
+SANITY_SIGNAL_TO_NOISE_FILENAME = 'gene_signal_to_noise.txt'
+SANITY_SIGNAL_TO_NOISE_NPY_FILENAME = 'gene_signal_to_noise.npy'
+# Bonsai needs Sanity's estimates at a single gene-variance, so that the reported posteriors can be turned back into a
+# likelihood by dividing out the prior. The 'MARG'-method instead marginalises over the gene-variance, which does not
+# give us such a likelihood.
+SANITY_ACCEPTED_METHODS = ('MLE', 'MAP', 'EAP')
+SANITY_REJECTED_METHODS = ('MARG',)
+
+
+def parse_version_string(version_string):
+    """
+    Turns a version-string like '2.0' or '2.0.0' into a tuple of three integers, so that versions can be compared with
+    each other. Missing components count as zero, so that '2' and '2.0' both give (2, 0, 0). Any trailing non-numeric
+    part, as in '2.1.0-beta', is ignored.
+    :param version_string: The version as reported by Sanity.
+    :return: Tuple of three integers, or None when no leading number could be found.
+    """
+    numbers = []
+    for component in version_string.strip().split('.'):
+        digits = ''
+        for character in component:
+            if not character.isdigit():
+                break
+            digits += character
+        if not digits:
+            break
+        numbers.append(int(digits))
+    if not numbers:
+        return None
+    return tuple((numbers + [0, 0, 0])[:3])
+
+
+def parse_sanity_command_headers(command_path):
+    """
+    Reads the header-lines that Sanity (from version 2.0 onwards) writes at the top of its 'sanity_command.txt'-file.
+    Such a file looks like:
+        # Timestamp: 2026-11-16 12:00:00
+        # Sanity version: 3.0.0
+        # Method: EAP
+        # LTQ estimate: measured
+        # Output mode: bonsai
+        Sanity -f count_table.tsv -d output_folder --bonsai-output-mode
+    The last two header-lines are written from version 3.0 onwards.
+    :param command_path: Full path to the 'sanity_command.txt'-file.
+    :return: Dictionary with the keys 'version' (tuple of three integers), 'method' (upper-case string),
+    'ltq_estimate' and 'output_mode' (lower-case strings). A value is None when the corresponding header-line is absent
+    or could not be interpreted.
+    """
+    headers = {'version': None, 'method': None, 'ltq_estimate': None, 'output_mode': None}
+    with open(command_path, 'r') as command_file:
+        for line in command_file:
+            line = line.strip()
+            if not line.startswith('#'):
+                # All header-lines start with a '#'. The first line without one is the Sanity-command itself.
+                break
+            keyword, _, value = line.lstrip('#').partition(':')
+            keyword = keyword.strip().lower()
+            value = value.strip()
+            if keyword == 'sanity version':
+                headers['version'] = parse_version_string(value)
+            elif keyword == 'method' and len(value):
+                headers['method'] = value.upper()
+            elif keyword == 'ltq estimate' and len(value):
+                headers['ltq_estimate'] = value.lower()
+            elif keyword == 'output mode' and len(value):
+                headers['output_mode'] = value.lower()
+    return headers
+
+
+def parse_sanity_command_file(command_path):
+    """
+    Reads the Sanity-version and the variance-estimation method from a 'sanity_command.txt'-file; see
+    parse_sanity_command_headers for the file-format and for the other header-lines.
+    :param command_path: Full path to the 'sanity_command.txt'-file.
+    :return: Tuple (version, method), where version is a tuple of three integers and method an upper-case string.
+    Either of the two is None when the corresponding header-line is absent or could not be interpreted.
+    """
+    headers = parse_sanity_command_headers(command_path)
+    return headers['version'], headers['method']
+
+
+def get_sanity_binary_version(binary_path):
+    """
+    Asks a Sanity binary for its version. Sanity older than 2.0 answers with just the number, as in '1.1', while
+    Sanity 2.0 and newer answer with 'Sanity version 2.0.0'. In both cases the version is the last word of the answer.
+    :param binary_path: Path to the compiled Sanity binary.
+    :return: Tuple of three integers, or None when Sanity could not be run or gave an answer we cannot interpret.
+    """
+    import subprocess
+    try:
+        answer = subprocess.run([binary_path, '-v'], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    words = answer.stdout.split()
+    if not len(words):
+        return None
+    return parse_version_string(words[-1])
+
+
+def read_sanity_gene_vector(filepath):
+    """
+    Reads one number per gene from a Sanity output-file, which is a text-file with one number per line, or an NPY-file
+    of shape (genes, 1).
+    :param filepath: Full path to the file.
+    :return: One-dimensional numpy-array with one value per gene.
+    """
+    if filepath.endswith('.npy'):
+        return np.asarray(np.load(filepath, allow_pickle=False), dtype=float).reshape(-1)
+    return np.atleast_1d(np.loadtxt(filepath))
+
+
+def resolve_sanity_measurement_filepaths(data_folder, headers):
+    """
+    Works out which files to read from the output of Sanity 3.0 or newer, and checks that they are all there.
+    Bonsai reads the measurement LTQs, which the Sanity-run must have written. A run that wrote only the posterior
+    estimates cannot be used: the prior cannot be divided out of those cell by cell, because their error-bars carry
+    the uncertainty on the gene-mean, which all cells of a gene share.
+    :param data_folder: Folder with the output of a single Sanity-run.
+    :param headers: The header-lines of its 'sanity_command.txt', as given by parse_sanity_command_headers.
+    :return: Tuple (filepaths, numpy_input, signal_to_noise_path), with filepaths as in resolve_sanity_filepaths,
+    numpy_input telling whether these are NPY-files instead of text-files, and signal_to_noise_path the full path to
+    Sanity's file with the signal-to-noise ratio per gene, or None when the folder does not hold that file.
+    """
+    ltq_estimate = headers['ltq_estimate']
+    if ltq_estimate is None:
+        mp_print("Could not read which LTQ-estimates the Sanity-output in {} holds.\n"
+                 "Expected a line of the form '# LTQ estimate: measured' in {}.".format(
+                     data_folder, SANITY_COMMAND_FILENAME), ERROR=True)
+        exit(1)
+    if ltq_estimate == 'posterior':
+        mp_print("The Sanity-output in {} holds only the posterior LTQs ('# LTQ estimate: posterior').\n"
+                 "Bonsai needs the measurement LTQs, which are the posterior with Sanity's prior divided out.\n"
+                 "Please rerun Sanity with '--bonsai-output-mode' (or with '--ltq-estimate measured').".format(
+                     data_folder), ERROR=True)
+        exit(1)
+    if ltq_estimate not in ('measured', 'both'):
+        mp_print("The Sanity-output in {} holds the LTQ-estimate '{}', which Bonsai does not know.\n"
+                 "Bonsai knows 'posterior', 'measured' and 'both'.".format(data_folder, ltq_estimate), ERROR=True)
+        exit(1)
+    numpy_input = (headers['output_mode'] == 'bonsai') or os.path.exists(
+        os.path.join(data_folder, SANITY_MEASUREMENT_NPY_FILENAMES['means']))
+    filenames = SANITY_MEASUREMENT_NPY_FILENAMES if numpy_input else SANITY_MEASUREMENT_FILENAMES
+    filepaths = {key: os.path.join(data_folder, filename) for key, filename in filenames.items()}
+    missing_paths = [filepath for filepath in filepaths.values() if not os.path.exists(filepath)]
+    if len(missing_paths):
+        for missing_path in missing_paths:
+            mp_print("File {} not found.".format(missing_path), WARNING=True)
+        mp_print("Could not find all Sanity-output that Bonsai needs in {}.\n"
+                 "Make sure to run Sanity with '--bonsai-output-mode'.".format(data_folder), ERROR=True)
+        exit(1)
+    # The signal-to-noise ratio per gene comes in the same format as the other files. It is not required: the first
+    # outputs of Sanity 3.0 did not hold it yet.
+    signal_to_noise_path = os.path.join(
+        data_folder, SANITY_SIGNAL_TO_NOISE_NPY_FILENAME if numpy_input else SANITY_SIGNAL_TO_NOISE_FILENAME)
+    if not os.path.exists(signal_to_noise_path):
+        signal_to_noise_path = None
+    return filepaths, numpy_input, signal_to_noise_path
+
+
+def resolve_sanity_filepaths(data_folder):
+    """
+    Works out which files in a Sanity output-folder Bonsai should read, and checks that they are all there; see
+    resolve_sanity_input, which also tells what kind of estimates these files hold.
+    :param data_folder: Folder with the output of a single Sanity-run.
+    :return: Dictionary with the keys 'means', 'stds', 'gene_variances' and 'gene_means', giving the full path to the
+    corresponding Sanity output-file.
+    """
+    return resolve_sanity_input(data_folder)['filepaths']
+
+
+def resolve_sanity_input(data_folder):
+    """
+    Works out which files in a Sanity output-folder Bonsai should read, and checks that they are all there.
+    When the folder holds no 'sanity_command.txt', we are dealing with Sanity older than version 2.0, and we expect the
+    '_vmax'-files that such a Sanity writes when it is run with '-max_v'. When the folder does hold a
+    'sanity_command.txt', we read the version and the method from it. For version 2 we expect the plain filenames
+    'delta.txt', 'd_delta.txt', 'variance.txt' and 'mu.txt'. In both these cases the files hold posterior deviations
+    from the gene-mean, and Bonsai divides out Sanity's prior itself.
+    From version 3.0 onwards we expect the measurement LTQs, as text or as NPY, out of which Sanity has already
+    divided its prior; see resolve_sanity_measurement_filepaths.
+    Reports the problem and exits when the Sanity-version is too old, when the method cannot be used by Bonsai, when
+    a run of version 3.0 or newer did not write the measurement LTQs, or when output-files are missing.
+    :param data_folder: Folder with the output of a single Sanity-run.
+    :return: Dictionary with the keys 'filepaths' (dictionary with the keys 'means', 'stds', 'gene_variances' and
+    'gene_means', giving the full path to the corresponding Sanity output-file), 'measurement_ltqs' (True when the
+    files hold absolute measurement LTQs without prior, False when they hold posterior deviations from the gene-mean),
+    'numpy_input' (True when the files are NPY-files instead of text-files) and 'signal_to_noise_path' (the full path
+    to Sanity's file with the signal-to-noise ratio per gene, or None when there is no such file, as for every
+    Sanity-version before 3.0).
+    """
+    command_path = os.path.join(data_folder, SANITY_COMMAND_FILENAME)
+    new_sanity = os.path.exists(command_path)
+    if new_sanity:
+        headers = parse_sanity_command_headers(command_path)
+        version, method = headers['version'], headers['method']
+        if version is None:
+            mp_print("Could not read the Sanity-version from {}.\n"
+                     "Expected a line of the form '# Sanity version: 2.0.0'.".format(command_path), ERROR=True)
+            exit(1)
+        if version < SANITY_MINIMUM_VERSION:
+            mp_print("The Sanity-output in {} was made with Sanity-version {}, but Bonsai needs at least Sanity-version"
+                     " {}.\nPlease update Sanity (https://github.com/jmbreda/Sanity) and rerun "
+                     "it.".format(data_folder, '.'.join(map(str, version)),
+                                  '.'.join(map(str, SANITY_MINIMUM_VERSION))), ERROR=True)
+            exit(1)
+        if method is None:
+            mp_print("Could not read the variance-estimation method from {}.\n"
+                     "Expected a line of the form '# Method: MAP'.".format(command_path), ERROR=True)
+            exit(1)
+        if method in SANITY_REJECTED_METHODS:
+            mp_print("The Sanity-output in {} was made with the variance-estimation method '{}'.\n"
+                     "Bonsai cannot use Sanity that was run with '-v_m MARG' as input, since that marginalises over "
+                     "the gene-variance, so that the reported estimates are not a likelihood that Bonsai can "
+                     "reconstruct.\nPlease rerun Sanity with its default method, '-v_m MAP'. Use '-v_m MLE' instead if "
+                     "you want to reproduce the output of Sanity-versions older than "
+                     "2.0.".format(data_folder, method), ERROR=True)
+            exit(1)
+        if method not in SANITY_ACCEPTED_METHODS:
+            mp_print("The Sanity-output in {} was made with the variance-estimation method '{}', which Bonsai does not "
+                     "know.\nBonsai can use Sanity-output made with any of these methods: {}.".format(
+                         data_folder, method, ', '.join(SANITY_ACCEPTED_METHODS)), ERROR=True)
+            exit(1)
+        if version >= SANITY_MEASUREMENT_VERSION:
+            filepaths, numpy_input, signal_to_noise_path = resolve_sanity_measurement_filepaths(data_folder, headers)
+            return {'filepaths': filepaths, 'measurement_ltqs': True, 'numpy_input': numpy_input,
+                    'signal_to_noise_path': signal_to_noise_path}
+        filenames = SANITY_FILENAMES
+    else:
+        filenames = SANITY_LEGACY_FILENAMES
+
+    filepaths = {key: os.path.join(data_folder, filename) for key, filename in filenames.items()}
+    missing_paths = [filepath for filepath in filepaths.values() if not os.path.exists(filepath)]
+    if len(missing_paths):
+        for missing_path in missing_paths:
+            mp_print("File {} not found.".format(missing_path), WARNING=True)
+        if new_sanity:
+            mp_print("Could not find all Sanity-output that Bonsai needs in {}.\n"
+                     "Make sure to run Sanity with the extended-output flag '-e 1'.".format(data_folder), ERROR=True)
+        elif os.path.exists(os.path.join(data_folder, SANITY_FILENAMES['means'])):
+            mp_print("Only found {}, not {}.\n"
+                     "Make sure to run Sanity with the argument '-max_v only_max_output'. When using Sanity 2.0 or "
+                     "newer, run it with '-e 1 -v_m MAP' instead.".format(SANITY_FILENAMES['means'],
+                                                                          SANITY_LEGACY_FILENAMES['means']), ERROR=True)
+        else:
+            mp_print("Could not find (the right) Sanity-output.\n"
+                     "Are you sure the argument --input_is_sanity_output should be set to True?"
+                     "\nAre you sure you are running Sanity with the extended-output flag '-e 1', "
+                     "and the vmax-argument '-max_v true'? When using Sanity 2.0 or newer, run it with "
+                     "'-e 1 -v_m MAP' instead.", ERROR=True)
+        exit(1)
+    return {'filepaths': filepaths, 'measurement_ltqs': False, 'numpy_input': False, 'signal_to_noise_path': None}
 
 
 def print_memory(location=None):

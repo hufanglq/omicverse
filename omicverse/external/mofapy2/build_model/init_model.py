@@ -3,12 +3,14 @@ Module to initialise a bioFAM model
 """
 
 import numpy as np
+import scipy as s
 import scipy.stats as stats
 from sys import path
 import sklearn.decomposition
 from sklearn.impute import SimpleImputer
 
 from ..core.nodes import *
+
 
 class initModel(object):
     def __init__(self, dim, data, lik, groups, seed):

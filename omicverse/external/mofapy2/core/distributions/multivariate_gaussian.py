@@ -1,9 +1,11 @@
 import numpy as np
+import scipy as s
 import numpy.linalg as linalg
+import scipy.stats as stats
 import sys
 from .basic_distributions import Distribution
 
-from ..utils import *
+from ...core.utils import *
 
 # from mofapy2.core import gpu_utils
 # TODO: Enable GPU support
@@ -238,7 +240,7 @@ class MultivariateGaussian(Distribution):
 
 
 class MultivariateGaussian_reparam(Distribution):
-    """
+    r"""
            Class to define multivariate Gaussian distribution with reparamtriation following Opper & Archambeau (2009)
     \      Each distribution's mean and covariance are reparametrized as
            mu = K alpha

@@ -42,6 +42,7 @@ def dynamical_analysis(sc_object,sc_object_aggr, n_states = None, n_states_seq =
     None, but the results are stored in the AnnData object including the transition matrix, the stationary distribution, the macrostates memberships, the selected genes, and the kernel.
     """
     import cellrank as cr
+    import signal as _ov_signal; _ov_signal.signal(_ov_signal.SIGPIPE, _ov_signal.SIG_IGN)  # ov-stt: keep SIGPIPE ignored (petsc4py)
 
     from cellrank.estimators import GPCCA
     gene_select = sc_object.var['r2_test'][sc_object.var['r2_test']>thresh_ms_gene].index.tolist()
@@ -274,6 +275,7 @@ def dynamical_iteration(adata, n_states=None, n_states_seq=None,
 
     """
     from cellrank.kernels import ConnectivityKernel
+    import signal as _ov_signal; _ov_signal.signal(_ov_signal.SIGPIPE, _ov_signal.SIG_IGN)  # ov-stt: keep SIGPIPE ignored (petsc4py)
     adata.uns['da_out']={}
     rho = pd.get_dummies(adata.obs['attractor']).to_numpy()
     construct_tenstor(adata,rho = rho)
@@ -385,8 +387,9 @@ def dynamical_iteration(adata, n_states=None, n_states_seq=None,
     adata.layers['velo'] = adata.obsm['tensor_v_aver'][:,:,1]
     
     if return_aggr_obj:
-        sc_object_aggr.obs['entropy'] = adata.obs['entropy'].values
-        sc_object_aggr.obs['speed'] = adata.obs['speed'].values
-        sc_object_aggr.obs['attractor'] = adata.obs['attractor'].values
+        sc_object_aggr = sc_object_aggr.copy()
+        sc_object_aggr.obs[['entropy', 'speed', 'attractor']] = adata.obs[
+            ['entropy', 'speed', 'attractor']
+        ].to_numpy()
         return sc_object_aggr
     

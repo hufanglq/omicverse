@@ -1,4 +1,10 @@
-"""FastCCC backend: omicverse re-implementation versus FastCCC 1.0.1.
+"""FastCCC backend: omicverse re-implementation versus official FastCCC.
+
+Scores and p-values must match the official package exactly; the ported 1.1.0
+numerics are checked against an installed FastCCC 1.1.0 by
+``tools/compare_fastccc_upstream.py`` in the audit workspace. The fixture below
+holds FastCCC 1.0.1 output, which the two 1.0.x switches
+(``small_p_method="legacy"``, ``quantile_method="grid"``) still reproduce.
 
 ``data/fastccc_reference.npz`` holds 304 real PBMC3k cells (8 cell types,
 two of them below the 30-cell CLT cutoff; genes limited to CellPhoneDB) and
@@ -34,7 +40,8 @@ _MODES = {
     "default": dict(),
     "q90_avg_geo": dict(single_unit_summary="Quantile_0.9", complex_aggregation="Average", LR_combination="Geometric"),
     "deg": dict(single_unit_summary="Q3", use_DEG=True),
-    "cauchy": dict(cauchy=True),
+    # the fixture is 1.0.1 output: the cauchy branch must use the 1.0.x rule
+    "cauchy": dict(cauchy=True, small_p_method="legacy"),
 }
 
 
@@ -135,3 +142,46 @@ def test_input_validation(adata):
         F.run(bad, groupby="cell_type", cpdb_file_path=str(_DB))
     with pytest.raises(TypeError, match="Unknown"):
         F.run(adata, groupby="cell_type", cpdb_file_path=str(_DB), n_bootstraps=3)
+
+
+def _engine(ref, db, **kw):
+    X = sp.csr_matrix((ref["data"], ref["indices"], ref["indptr"]), shape=tuple(ref["shape"]))
+    return run_fastccc_engine(X, ref["labels"].astype(str), ref["genes"].astype(str), db, **kw)
+
+
+def test_cauchy_default_is_acat(ref, db):
+    """The default combination must not let one module with p == 1 veto a pair."""
+    acat = _engine(ref, db, cauchy=True)
+    legacy = _engine(ref, db, cauchy=True, small_p_method="legacy")
+    # the 1.0.1 fixture is the legacy rule
+    want = ref["cauchy_pvals"].astype(np.float64)
+    np.testing.assert_allclose(np.clip(legacy.pvalues.to_numpy(), 0.0, 1.0), want,
+                               rtol=1e-3, atol=5e-4)
+    got_a = acat.pvalues.to_numpy() < 0.05
+    got_l = legacy.pvalues.to_numpy() < 0.05
+    assert (got_l & ~got_a).sum() == 0, "ACAT may only gain calls, never lose one"
+    assert got_a.sum() > got_l.sum()
+
+
+def test_cauchy_combine_edges():
+    from omicverse.external.fastccc import cauchy_combine
+
+    one = [pd.DataFrame(np.array([[1.0]]))]
+    assert cauchy_combine(one)[1].iloc[0, 0] == pytest.approx(1.0)  # single module stays 1
+    pair = [pd.DataFrame(np.array([[1.0]])), pd.DataFrame(np.array([[1e-4]]))]
+    assert cauchy_combine(pair)[1].iloc[0, 0] < 0.05                  # no veto
+    assert cauchy_combine(pair, small_p_method="legacy")[1].iloc[0, 0] > 0.99
+    zeros = [pd.DataFrame(np.zeros((1, 1))) for _ in range(2)]
+    assert cauchy_combine(zeros)[1].iloc[0, 0] == 0.0                 # exact zero is admissible
+    with pytest.raises(ValueError, match="small_p_method"):
+        cauchy_combine(pair, small_p_method="bogus")
+
+
+def test_quantile_method_switch(ref, db):
+    closed = _engine(ref, db, single_unit_summary="Quantile_0.9")
+    grid = _engine(ref, db, single_unit_summary="Quantile_0.9", quantile_method="grid")
+    np.testing.assert_allclose(closed.strength.to_numpy(), grid.strength.to_numpy(), rtol=1e-12)
+    # only the far tail of the p-values moves between the two order-statistic nulls
+    assert np.abs(closed.pvalues.to_numpy() - grid.pvalues.to_numpy()).max() < 5e-3
+    with pytest.raises(ValueError, match="closed' or 'grid"):
+        _engine(ref, db, single_unit_summary="Quantile_0.9", quantile_method="bogus")

@@ -1,33 +1,13 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
+import inspect
 import math
+from loguru import logger
 import os
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
-# Transformers renamed SampleDecoderOnlyOutput → GenerateDecoderOnlyOutput
-# around v4.45; older versions only have the former. scMulan only uses this
-# as a return-type carrier (sequences/scores/attentions/hidden_states +
-# expression), so a local dataclass fallback is fine when neither name is
-# importable. This keeps the published checkpoint weight-compatible — no
-# retraining needed — while letting the package install across a wide
-# range of transformers versions.
-try:
-    from transformers.generation.utils import SampleDecoderOnlyOutput
-except ImportError:
-    try:
-        from transformers.generation.utils import (
-            GenerateDecoderOnlyOutput as SampleDecoderOnlyOutput,
-        )
-    except ImportError:
-        from dataclasses import dataclass
-        from typing import Optional, Tuple
-        @dataclass
-        class SampleDecoderOnlyOutput:
-            sequences: Optional["torch.LongTensor"] = None
-            scores: Optional[Tuple["torch.FloatTensor"]] = None
-            attentions: Optional[Tuple[Tuple["torch.FloatTensor"]]] = None
-            hidden_states: Optional[Tuple[Tuple["torch.FloatTensor"]]] = None
+from transformers.generation.utils import SampleDecoderOnlyOutput
 
 
 class LayerNorm(nn.Module):
@@ -136,7 +116,7 @@ class scMulanModel(nn.Module):
         self.epx_head = nn.Linear(config.n_embd, config.vocab_size, bias=False) # expr level
 
         if 'LOCAL_RANK' not in os.environ or os.environ['LOCAL_RANK'] == '0':
-            print("number of parameters: %.2fM" % (self.get_num_params()/1e6,))
+            logger.info("number of parameters: %.2fM" % (self.get_num_params()/1e6,))
         
     def get_num_params(self): 
         n_params = sum(p.numel() for p in self.parameters())

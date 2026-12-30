@@ -10,28 +10,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .attribute_parsing import expand_attribute_strings
+"""Parse, inspect, synthesize, and write GTF genomic annotation tables."""
+
+from .attribute_parsing import expand_attribute_strings, iter_attribute_pairs
+from .completeness import attach_transcript_completeness, transcript_completeness
 from .create_missing_features import create_missing_features
 from .parsing_error import ParsingError
 from .read_gtf import (
-    read_gtf, 
-    parse_gtf,
-    parse_gtf_pandas, 
-    parse_gtf_and_expand_attributes, 
+    GENCODE_BIOTYPE_ALIASES,
+    INTEGER_VERSION_COLUMNS,
     REQUIRED_COLUMNS,
+    parse_gtf,
+    parse_gtf_and_expand_attributes,
+    parse_gtf_pandas,
+    read_gtf,
 )
+from .write_gtf import write_gtf
 
-__version__ = "2.5.0"
+__version__ = "3.4.5"
 
 __all__ = [
-    "__version__",
-    "expand_attribute_strings",
-    "create_missing_features",
-
-    "parse_gtf_and_expand_attributes",
+    "GENCODE_BIOTYPE_ALIASES",
+    "INTEGER_VERSION_COLUMNS",
     "REQUIRED_COLUMNS",
     "ParsingError",
-    "read_gtf",
+    "__version__",
+    "attach_transcript_completeness",
+    "create_missing_features",
+    "expand_attribute_strings",
+    "iter_attribute_pairs",
     "parse_gtf",
+    "parse_gtf_and_expand_attributes",
     "parse_gtf_pandas",
+    "read_gtf",
+    "transcript_completeness",
+    "write_gtf",
 ]

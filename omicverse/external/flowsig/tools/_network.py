@@ -1,396 +1,391 @@
-from functools import reduce
-from timeit import default_timer as timer
-from typing import List, Optional, Sequence
-
-import anndata as ad
+from typing import Tuple, Optional, Set, Sequence
+from collections.abc import Callable
+from collections import defaultdict
+from dataclasses import dataclass
 import numpy as np
+from causaldag import unknown_target_igsp, gsp
+from causaldag import partial_correlation_suffstat, partial_correlation_test, MemoizedCI_Tester
+from causaldag import gauss_invariance_suffstat, gauss_invariance_test, MemoizedInvarianceTester
+import time
+from ..preprocessing import FlowSigConfig
+
+from tqdm import tqdm
 from joblib import Parallel, delayed
-from scipy.sparse import issparse
+from anndata import AnnData
+import warnings
+warnings.filterwarnings('ignore')
 
-
-def _as_flow_matrix(adata: ad.AnnData, flow_expr_key: str) -> np.ndarray:
-    """Extract a dense, numeric flow-expression matrix in the parent process."""
-    if flow_expr_key not in adata.obsm:
-        raise ValueError(f"adata.obsm does not contain flow_expr_key={flow_expr_key!r}.")
-
-    samples = adata.obsm[flow_expr_key]
-    if issparse(samples):
-        samples = samples.toarray()
-    samples = np.asarray(samples)
-
-    if samples.ndim != 2:
-        raise ValueError(
-            f"adata.obsm[{flow_expr_key!r}] must be a two-dimensional matrix."
-        )
-    if samples.shape[0] != adata.n_obs:
-        raise ValueError(
-            f"adata.obsm[{flow_expr_key!r}] has {samples.shape[0]} rows, "
-            f"but adata has {adata.n_obs} observations."
-        )
-    if not np.issubdtype(samples.dtype, np.number):
-        raise ValueError(f"adata.obsm[{flow_expr_key!r}] must contain numeric values.")
-
-    return samples
-
-
-def _indices_by_block(labels: np.ndarray) -> List[np.ndarray]:
-    """Return observation indices grouped by their spatial block label."""
-    labels = np.asarray(labels)
-    if labels.ndim != 1:
-        raise ValueError("Spatial block labels must be one-dimensional.")
-    if labels.size == 0:
-        raise ValueError("Spatial block labels cannot be empty.")
-
-    _, inverse = np.unique(labels, return_inverse=True)
-    return [np.flatnonzero(inverse == block) for block in range(inverse.max() + 1)]
-
-
-def _resample_matrix(
-    samples: np.ndarray,
-    rng: np.random.Generator,
-    indices_by_blocks: Optional[Sequence[np.ndarray]] = None,
+def _resample_indices(
+        X: np.ndarray,
+        rng: np.random.Generator,
+        *,
+        indices_by_blocks: Optional[list[np.ndarray]] = None,
 ) -> np.ndarray:
-    """Bootstrap rows globally or within each supplied spatial block."""
-    if indices_by_blocks is None:
-        return samples[rng.integers(0, samples.shape[0], size=samples.shape[0])]
+    n = X.shape[0]
+    if indices_by_blocks is None:                       # Sample individual cells
+        return X[rng.integers(0, n, n)]
 
-    resampled = samples.copy()
+    # Block bootstrapping for spatial data
+    X_rs = X.copy()                                
     for indices in indices_by_blocks:
-        indices = np.asarray(indices, dtype=int)
-        if indices.size == 0:
-            continue
-        sampled_indices = rng.choice(indices, size=indices.size, replace=True)
-        resampled[indices] = samples[sampled_indices]
-    return resampled
+        X_rs[indices] = X[rng.choice(indices, size=indices.size)]
+    return X_rs
 
+def _indices_by_block(labels: np.ndarray) -> list[np.ndarray]:
+    # inverse gives the block‑id of each row in a single pass
+    _, inverse = np.unique(labels, return_inverse=True)
+    n_blocks = inverse.max() + 1
+    return [np.where(inverse == b)[0] for b in range(n_blocks)]
 
-def _drop_zero_std_columns(
-    matrices: Sequence[np.ndarray],
-) -> tuple[np.ndarray, List[np.ndarray]]:
-    """Keep features with non-zero standard deviation in every matrix."""
-    nonzero_masks = [np.std(matrix, axis=0) > 0 for matrix in matrices]
-    keep = np.flatnonzero(reduce(np.logical_and, nonzero_masks))
-    if keep.size == 0:
-        raise ValueError("No flow variables have non-zero variance in this bootstrap.")
-    return keep, [matrix[:, keep] for matrix in matrices]
+def _drop_zero_sd_cols(
+        matrices: Sequence[np.ndarray]
+) -> Tuple[np.ndarray, list[np.ndarray]]:
 
+    # boolean masks of shape (n_features,) for each matrix
+    non_zero_masks = [(m.std(0) != 0) for m in matrices]
+    keep_mask = np.logical_and.reduce(non_zero_masks)
+    keep_idx = np.where(keep_mask)[0]
+    filtered = [m[:, keep_idx] for m in matrices]
+    return keep_idx, filtered
 
-def _learn_gsp(samples: np.ndarray, alpha: float) -> np.ndarray:
-    from causaldag import gsp
-    from causaldag import (
-        MemoizedCI_Tester,
-        partial_correlation_suffstat,
-        partial_correlation_test,
-    )
+def _bootstrap_network(
+        X_ctrl: np.ndarray,
+        X_pert_list: Optional[list[np.ndarray]] = None,
+        *,
+        indices_by_blocks_ctrl: Optional[np.ndarray] = None,
+        indices_by_blocks_pert: Optional[list[np.ndarray]] = None,
+        rng: np.random.Generator,
+        learner:  Callable[..., Tuple[np.ndarray, ...]],
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, list[Set[int]]]:
+    """
+    # Bootstrap samples from data matrix X, either by individual cells or by blocks (for spatial data).
+    # Also returns which features have zero standard deviation and should be dropped for instance.
+    """
+    X_ctrl_rs = _resample_indices(X_ctrl, rng, indices_by_blocks=indices_by_blocks_ctrl)
 
-    nodes = set(range(samples.shape[1]))
-    obs_suffstat = partial_correlation_suffstat(samples, invert=True)
-    ci_tester = MemoizedCI_Tester(
-        partial_correlation_test, obs_suffstat, alpha=alpha
-    )
-    est_dag = gsp(nodes, ci_tester, nruns=20)
-    return est_dag.cpdag().to_amat()[0]
+    if X_pert_list is not None:
+        X_pert_rs_list = [
+            _resample_indices(X_pert, rng, indices_by_blocks=indices_by_blocks_pert)
+            for X_pert, indices_by_blocks in zip(X_pert_list, indices_by_blocks_pert or [None]*len(X_pert_list))
+        ]
+        keep_idx, mats = _drop_zero_sd_cols([X_ctrl_rs, *X_pert_rs_list])
+        X_ctrl_rs, *X_pert_rs_list = mats
 
+        A, pert_targets = learner(X_ctrl_rs, X_pert_rs_list)
+        return keep_idx, A, pert_targets
+    else:
+        # GSP / no perturbed conditions
+        keep_idx, (X_ctrl_rs,) = _drop_zero_sd_cols([X_ctrl_rs])
+        A = learner(X_ctrl_rs)
+        return keep_idx, A
 
-def _learn_utigsp(
-    control_samples: np.ndarray,
-    perturbed_samples: Sequence[np.ndarray],
-    alpha: float,
-    alpha_inv: float,
-) -> tuple[np.ndarray, Sequence[set[int]]]:
-    from causaldag import (
-        MemoizedCI_Tester,
-        MemoizedInvarianceTester,
-        gauss_invariance_suffstat,
-        gauss_invariance_test,
-        partial_correlation_suffstat,
-        partial_correlation_test,
-        unknown_target_igsp,
-    )
+def _learn_gsp(X: np.ndarray, 
+               alpha: float = 1e-3
+) -> np.ndarray:                      
+    suff = partial_correlation_suffstat(X, invert=True)
+    ci   = MemoizedCI_Tester(partial_correlation_test, suff, alpha=alpha)
+    return gsp(set(range(X.shape[1])), ci, nruns=20).cpdag().to_amat()[0]
 
-    nodes = set(range(control_samples.shape[1]))
-    obs_suffstat = partial_correlation_suffstat(control_samples, invert=True)
-    invariance_suffstat = gauss_invariance_suffstat(
-        control_samples, list(perturbed_samples)
-    )
-    ci_tester = MemoizedCI_Tester(
-        partial_correlation_test, obs_suffstat, alpha=alpha
-    )
-    invariance_tester = MemoizedInvarianceTester(
-        gauss_invariance_test, invariance_suffstat, alpha=alpha_inv
-    )
-    setting_list = [dict(known_interventions=[]) for _ in perturbed_samples]
+def _learn_utigsp(X_ctrl: np.ndarray,
+                  X_pert_list: list[np.ndarray],
+                  alpha: float = 1e-3,
+                  alpha_inv: float = 1e-3) -> Tuple[np.ndarray, list[Set[int]]]:
+    """
+    Learner function for the UT-IGSP algorithm.
+    """
+    suff_ctrl = partial_correlation_suffstat(X_ctrl, invert=True)
+    ci   = MemoizedCI_Tester(partial_correlation_test, suff_ctrl, alpha=alpha)
+    
+    # Invariance testing
+    suff_inv = gauss_invariance_suffstat(X_ctrl, X_pert_list)
+    invariance_tester = MemoizedInvarianceTester(gauss_invariance_test, suff_inv, alpha=alpha_inv)
 
-    est_dag, est_targets_list = unknown_target_igsp(
-        setting_list,
-        nodes,
-        ci_tester,
-        invariance_tester,
-        nruns=20,
-    )
-    est_icpdag = est_dag.interventional_cpdag(
-        est_targets_list, cpdag=est_dag.cpdag()
-    )
+    # Assume unknown interventions for UT-IGSP
+    setting_list = [dict(known_interventions=[]) for _ in X_pert_list]
+
+    # Run the UT-IGSP algorithm
+    est_dag, est_targets_list = unknown_target_igsp(setting_list, 
+                                                    set(range(X_ctrl.shape[1])),
+                                                    ci,
+                                                    invariance_tester,
+                                                    nruns=20)
+    
+    est_icpdag = est_dag.interventional_cpdag(est_targets_list, cpdag=est_dag.cpdag())
+
     return est_icpdag.to_amat()[0], est_targets_list
 
-
-def run_gsp(
-    samples: np.ndarray,
-    use_spatial: bool = False,
-    indices_by_blocks: Optional[Sequence[np.ndarray]] = None,
-    alpha: float = 1e-3,
-    seed: int = 0,
-):
-    """Run one observational GSP bootstrap using serialization-safe inputs."""
+def run_gsp(samples: np.ndarray,
+            use_spatial: bool = False,
+            indices_by_blocks: Optional[list[np.ndarray]] = None,
+            alpha: float = 1e-3,
+            seed: int = 0) -> dict:
+    
     if use_spatial and indices_by_blocks is None:
-        raise ValueError("Spatial block indices are required when use_spatial=True.")
-
+        raise ValueError("Block labels must be provided for spatial data.")
+    
+    # Reseed the random number generator
     rng = np.random.default_rng(seed)
-    resampled = _resample_matrix(
-        samples,
-        rng,
-        indices_by_blocks=indices_by_blocks if use_spatial else None,
-    )
-    keep, (resampled,) = _drop_zero_std_columns([resampled])
-    adjacency_cpdag = _learn_gsp(resampled, alpha)
+    
+    keep, A = _bootstrap_network(X_ctrl=samples,
+                                rng=rng,
+                                learner=lambda X: _learn_gsp(X, alpha),
+                                indices_by_blocks_ctrl=indices_by_blocks if use_spatial else None)
+    return {"flow_var_indices": keep, "adjacency_cpdag": A}
 
-    return {
-        "nonzero_flow_vars_indices": keep,
-        "adjacency_cpdag": adjacency_cpdag,
-    }
-
-
-def run_utigsp(
-    control_samples: np.ndarray,
-    perturbed_samples: Sequence[np.ndarray],
-    use_spatial: bool = False,
-    indices_by_blocks_control: Optional[Sequence[np.ndarray]] = None,
-    indices_by_blocks_perturbed: Optional[Sequence[Sequence[np.ndarray]]] = None,
-    alpha: float = 1e-3,
-    alpha_inv: float = 1e-3,
-    seed: int = 0,
-):
-    """Run one interventional GSP bootstrap using serialization-safe inputs."""
-    if use_spatial and (
-        indices_by_blocks_control is None or indices_by_blocks_perturbed is None
-    ):
-        raise ValueError("Spatial block indices are required when use_spatial=True.")
-
+def run_utigsp(samples_ctrl: np.ndarray,
+               samples_pert_list: list[np.ndarray],
+                use_spatial: bool = False,
+                indices_by_blocks_ctrl: Optional[list[np.ndarray]] = None,
+                indices_by_blocks_pert: Optional[list[np.ndarray]] = None,
+                alpha: float=1e-3,
+                alpha_inv: float = 1e-3,
+                seed: int = 0) -> dict:
+    
+    if use_spatial and (indices_by_blocks_ctrl is None or indices_by_blocks_pert is None):
+        raise ValueError("Block labels must be provided for spatial data (separate for control and perturbed).")
+    
+    # Reseed the random number generator
     rng = np.random.default_rng(seed)
-    control_resampled = _resample_matrix(
-        control_samples,
-        rng,
-        indices_by_blocks_control if use_spatial else None,
-    )
-    perturbed_resampled = [
-        _resample_matrix(
-            samples,
-            rng,
-            indices_by_blocks_perturbed[index] if use_spatial else None,
-        )
-        for index, samples in enumerate(perturbed_samples)
-    ]
 
-    keep, matrices = _drop_zero_std_columns(
-        [control_resampled, *perturbed_resampled]
-    )
-    control_resampled, *perturbed_resampled = matrices
-    adjacency_cpdag, targets = _learn_utigsp(
-        control_resampled, perturbed_resampled, alpha, alpha_inv
-    )
-    perturbed_targets_indices = [
-        keep[np.asarray(sorted(target_set), dtype=int)] for target_set in targets
-    ]
+    keep, A, pert_targets = _bootstrap_network(X_ctrl=samples_ctrl,
+                                               X_pert_list=samples_pert_list,
+                                               rng=rng,
+                                               learner=lambda Xc, Xp: _learn_utigsp(Xc, Xp, alpha, alpha_inv),
+                                               indices_by_blocks_ctrl=indices_by_blocks_ctrl if use_spatial else None,
+                                               indices_by_blocks_pert=indices_by_blocks_pert if use_spatial else None)
+    
+    return {'flow_var_indices':keep, 'adjacency_cpdag':A,'perturbed_targets_indices':pert_targets}
 
-    return {
-        "nonzero_flow_vars_indices": keep,
-        "adjacency_cpdag": adjacency_cpdag,
-        "perturbed_targets_indices": perturbed_targets_indices,
-    }
+# Class to help with bootstrapping
+@dataclass(frozen=True, slots=True)
+class BootstrapPlan:
+    job_id:      int
+    seed:        int
+    ctrl_X:      np.ndarray
+    pert_Xs:     Optional[list[np.ndarray]]
+    indices_by_blocks_ctrl: Optional[list[np.ndarray]]
+    indices_by_blocks_pert: Optional[list[np.ndarray]]
+    learner:     Callable[..., tuple[np.ndarray, ...]]
+    alpha_ci:    float 
+    alpha_inv:   float
 
-
-def learn_intercellular_flows(
-    adata: ad.AnnData,
-    condition_key: str = None,
-    control_key: str = None,
-    flowsig_key: str = "flowsig_network",
-    flow_expr_key: str = "X_flow",
-    use_spatial: Optional[bool] = False,
-    block_key: Optional[str] = None,
-    n_jobs: int = 1,
-    n_bootstraps: int = 100,
-    alpha_ci: float = 1e-3,
-    alpha_inv: float = 1e-3,
-):
+    def run(self) -> dict:
+        rng = np.random.default_rng(self.seed)
+        if self.pert_Xs is None:
+            keep, A = _bootstrap_network(
+                self.ctrl_X,
+                rng=rng,
+                indices_by_blocks_ctrl=self.indices_by_blocks_ctrl,
+                learner=lambda X: self.learner(X, self.alpha_ci),
+            )
+            return {"keep": keep, "A": A}
+        else:
+            keep, A, pert = _bootstrap_network(
+                self.ctrl_X,
+                self.pert_Xs,
+                rng=rng,
+                indices_by_blocks_ctrl=self.indices_by_blocks_ctrl,
+                indices_by_blocks_pert=self.indices_by_blocks_pert,
+                learner=lambda Xc, Xp: self.learner(
+                    Xc, Xp, self.alpha_ci, self.alpha_inv
+                ),
+            )
+            return {"keep": keep, "A": A, "targets": pert}
+        
+def learn_intercellular_flows(adata: AnnData,
+                        condition_key: str | None = None,
+                        control: str | None = None, 
+                        use_spatial: bool = False,
+                        block_key: str | None = None,
+                        n_jobs: int = 1,
+                        n_bootstraps: int = 100,
+                        alpha_ci: float = 1e-3,
+                        alpha_inv: float = 1e-3,
+                        config: FlowSigConfig = FlowSigConfig(),
+) -> None:
     """
-    Learn a causal intercellular signaling network by bootstrap aggregation.
+    Learn the causal signaling network from cell-type-ligand expression constructed
+    from scRNA-seq and a base network derived from cell-cell communication inference.
 
-    The public API and output schema are retained for compatibility. Parallel
-    workers receive only NumPy matrices and integer indices; the AnnData object
-    is read and mutated exclusively in the parent process.
+    This method splits the cell-type-ligand expression into control and perturbed
+    samples (one sample for each perturbed condition). We then use UT-IGSP [Squires2020]
+    and partial correlation testing to learn the causal signaling DAG and the list of 
+    perturbed (intervention) targets.
+    
+    The base network is also used as a list of initial node permutations for DAG learning.
+    To overcome the DAG assumption, as cell-cell communication networks are not necessarily
+    DAGS, we use bootstrap aggregation to cover as many possible causal edges and the list
+    of node permutations is constructed from all possible DAG subsets of the base network.
+    Each boostrap sample is generated by sampling with replacement.
 
     Parameters
     ----------
     adata
-        Annotated data containing flow expressions and FlowSig variable metadata.
-    condition_key
-        Observation column separating control and perturbed conditions.
-    control_key
-        Control value in ``adata.obs[condition_key]``.
-    flowsig_key
-        Key in ``adata.uns`` containing FlowSig metadata and receiving results.
+        The annotated dataframe (typically from Scanpy) of the single-cell data.
+        Must contain constructed flow expression matrices and knowledge of
+        possible cellular flow variables.
+
+    condition_key 
+        The label in adata.obs which we use to partition the data.
+
+    control
+        The category in adata.obs[condition_key] that specifies which cells belong 
+        to the control condition, which is known in causal inference as the observational 
+        data.
+
+    flowsig_network_key
+        The label for which output will be stored in adata.uns
+
     flow_expr_key
-        Key in ``adata.obsm`` containing the flow-expression matrix.
+        The label for which the augmente dflow expression expression is stored in adata.obsm
+
     use_spatial
-        Whether to bootstrap observations within spatial blocks.
+        Boolean for whether or not we are analysing spatial data, and thus need to use
+        block bootstrapping rather than normal bootstrapping, where we resample across all
+        cells.
+
     block_key
-        Observation column defining spatial blocks.
+        The label that specfies from which observation key we use to construct (hopefully)
+        spatially correlated blocks used for block bootstrapping to learn spatially resolved
+        cellular flows. These blocks can be simply just dividing the tissue into rougly
+        equally spaced tissue regions, or can be based on tissue annotation (e.g. organ, cell type).
+    
     n_jobs
-        Number of joblib worker processes.
-    n_bootstraps
-        Number of bootstrap samples.
+        Number of CPU cores that are used during bootstrap aggregation. If n_jobs > 1, jobs
+        are submitted in parallel using multiprocessing
+
+    n_boostraps
+        Number of bootstrap samples to generate for causal DAG learning.
+
     alpha_ci
-        Conditional-independence significance level.
+        The significance level used to test for conditional independence
+    
     alpha_inv
-        Conditional-invariance significance level.
+        The significance level used to test for conditional invariance.
+
+    Returns
+    -------
+    flow_vars
+        The list of cell-type-ligand pairs used during causal structure learning,
+        stored in adata.uns[flowsig_network_key]['flow_vars'].
+
+    adjacency
+        The weighted adjacency matrix encoding a bagged CPDAG,
+        where weights are determined from bootstrap aggregation. Stored in 
+        adata.uns[flowsig_network_key]['adjacency']
+
+    perturbed_targets
+        The list of inferred perturbed targets, as determined by conditional invariance
+        testing and their bootstrapped probability of perturbations. Stored in
+        adata.uns[flowsig_network_key]['perturbed_targets']
+
+    References
+    ----------
+
+    .. [Squires2020] Squires, C., Wang, Y., & Uhler, C. (2020, August). Permutation-based
+     causal structure learning with unknown intervention targets. In Conference on
+     Uncertainty in Artificial Intelligence (pp. 1039-1048). PMLR.
+
     """
-    if not isinstance(n_bootstraps, int) or n_bootstraps < 1:
-        raise ValueError("n_bootstraps must be an integer greater than or equal to 1.")
-    if not isinstance(n_jobs, int) or n_jobs == 0:
-        raise ValueError("n_jobs must be a non-zero integer.")
-    if flowsig_key not in adata.uns:
-        raise ValueError(f"adata.uns does not contain flowsig_key={flowsig_key!r}.")
-    if "flow_var_info" not in adata.uns[flowsig_key]:
-        raise ValueError(
-            f"adata.uns[{flowsig_key!r}] does not contain 'flow_var_info'."
-        )
 
-    samples = _as_flow_matrix(adata, flow_expr_key)
-    flow_vars = list(adata.uns[flowsig_key]["flow_var_info"].index)
-    if len(flow_vars) != samples.shape[1]:
-        raise ValueError(
-            "The number of flow variables does not match the columns in the "
-            f"flow-expression matrix ({len(flow_vars)} != {samples.shape[1]})."
-        )
+    # Extract the control and perturbed samples
+    flow_expr_key = config.flowsig_expr_key
+    flowsig_network_key = config.flowsig_network_key
 
-    block_labels = None
-    if use_spatial:
-        if block_key is None:
-            raise ValueError("block_key must be provided when use_spatial=True.")
-        if block_key not in adata.obs:
-            raise ValueError(f"adata.obs does not contain block_key={block_key!r}.")
-        block_labels = np.asarray(adata.obs[block_key])
-        if block_labels.shape[0] != samples.shape[0]:
-            raise ValueError("Spatial block labels must match the number of observations.")
+    if flow_expr_key not in adata.obsm.keys():
+        raise ValueError(f'flow expression key {flow_expr_key} not found in adata.obsm')
+    if flowsig_network_key not in adata.uns.keys():
+        raise ValueError(f'flow signature key {flowsig_network_key} not found in adata.uns')
+    if use_spatial and block_key is None:   
+        raise ValueError("Block key must be provided for spatial data.")
+    if block_key and block_key not in adata.obs.keys():
+        raise ValueError(f'block key {block_key} not found in adata.obs')
+    
+    # Get the flow expression matrices
+    X_all = adata.obsm[flow_expr_key]
+    blocks_all = adata.obs[block_key].values if (use_spatial and block_key) else None
+    flow_vars = adata.uns[flowsig_network_key]["flow_var_info"].index.to_list()
 
-    if condition_key is not None:
-        if condition_key not in adata.obs:
-            raise ValueError(
-                f"adata.obs does not contain condition_key={condition_key!r}."
-            )
-        if control_key is None:
-            raise ValueError(
-                "control_key must be provided when condition_key is specified."
-            )
-
-        condition_labels = np.asarray(adata.obs[condition_key])
-        if condition_labels.shape[0] != samples.shape[0]:
-            raise ValueError("Condition labels must match the number of observations.")
-        conditions = list(adata.obs[condition_key].unique())
-        if control_key not in conditions:
-            raise ValueError(
-                f"control_key={control_key!r} is not present in "
-                f"adata.obs[{condition_key!r}]."
-            )
-        perturbed_keys = [condition for condition in conditions if condition != control_key]
-        if not perturbed_keys:
-            raise ValueError("At least one perturbed condition is required.")
-
-        control_mask = condition_labels == control_key
-        control_samples = samples[control_mask]
-        perturbed_samples = [
-            samples[condition_labels == condition] for condition in perturbed_keys
-        ]
-        control_blocks = (
-            _indices_by_block(block_labels[control_mask]) if use_spatial else None
-        )
-        perturbed_blocks = (
-            [
-                _indices_by_block(block_labels[condition_labels == condition])
-                for condition in perturbed_keys
-            ]
-            if use_spatial
-            else None
-        )
-
-        print(f"starting computations on {n_jobs} cores")
-        start = timer()
-        bootstrap_results = Parallel(n_jobs=n_jobs, prefer="processes")(
-            delayed(run_utigsp)(
-                control_samples,
-                perturbed_samples,
-                use_spatial,
-                control_blocks,
-                perturbed_blocks,
-                alpha_ci,
-                alpha_inv,
-                bootstrap,
-            )
-            for bootstrap in range(n_bootstraps)
-        )
-        print(f"elapsed time: {timer() - start}")
-
-        bagged_adjacency = np.zeros((len(flow_vars), len(flow_vars)))
-        bagged_perturbed_targets = [
-            np.zeros(len(flow_vars)) for _ in perturbed_keys
-        ]
-        for result in bootstrap_results:
-            keep = result["nonzero_flow_vars_indices"]
-            bagged_adjacency[np.ix_(keep, keep)] += result["adjacency_cpdag"]
-            for index, targets in enumerate(result["perturbed_targets_indices"]):
-                bagged_perturbed_targets[index][targets] += 1
-
-        bagged_adjacency /= float(n_bootstraps)
-        bagged_perturbed_targets = [
-            targets / float(n_bootstraps) for targets in bagged_perturbed_targets
-        ]
-        network_results = {
-            "flow_vars": flow_vars,
-            "adjacency": bagged_adjacency,
-            "perturbed_targets": bagged_perturbed_targets,
-        }
+    # Use GSP if no perturbation specified
+    if condition_key is None:
+        if use_spatial:
+            ctrl_X, pert_Xs = X_all, None
+            ctrl_blocks, pert_blocks = blocks_all, None
+            learner = _learn_gsp 
+        else:
+            ctrl_X, pert_Xs = X_all, None
+            learner = _learn_gsp
+    # Use UT-IGSP for ctrl vs. perturbed
     else:
-        indices_by_blocks = _indices_by_block(block_labels) if use_spatial else None
+        if control is None:
+            raise ValueError("control must be specified when condition_key is given")
 
-        print(f"starting computations on {n_jobs} cores")
-        start = timer()
-        bootstrap_results = Parallel(n_jobs=n_jobs, prefer="processes")(
-            delayed(run_gsp)(
-                samples,
-                use_spatial,
-                indices_by_blocks,
-                alpha_ci,
-                bootstrap,
-            )
-            for bootstrap in range(n_bootstraps)
+        mask_ctrl = adata.obs[condition_key] == control
+        ctrl_X = X_all[mask_ctrl]
+        ctrl_blocks= blocks_all[mask_ctrl] if blocks_all is not None else None
+
+        pert_keys = [k for k in adata.obs[condition_key].unique() if k != control]
+        pert_Xs = [X_all[adata.obs[condition_key] == k] for k in pert_keys]
+        pert_blocks = (
+            [blocks_all[adata.obs[condition_key] == k] for k in pert_keys]
+            if blocks_all is not None else None
         )
-        print(f"elapsed time: {timer() - start}")
+        learner = _learn_utigsp
 
-        bagged_adjacency = np.zeros((len(flow_vars), len(flow_vars)))
-        for result in bootstrap_results:
-            keep = result["nonzero_flow_vars_indices"]
-            bagged_adjacency[np.ix_(keep, keep)] += result["adjacency_cpdag"]
-        bagged_adjacency /= float(n_bootstraps)
-        network_results = {
+    indices_by_blocks_ctrl = _indices_by_block(ctrl_blocks) if use_spatial else None
+    indices_by_blocks_pert = [_indices_by_block(b) for b in pert_blocks] if (use_spatial and pert_blocks) else None
+
+    root_rng = np.random.default_rng(0)
+    seeds = root_rng.integers(0, 2**32 - 1, size=n_bootstraps)
+
+    plans = [
+        BootstrapPlan(
+            job_id=i,
+            seed=int(seeds[i]),
+            ctrl_X=ctrl_X,
+            pert_Xs=pert_Xs,
+            indices_by_blocks_ctrl=indices_by_blocks_ctrl,
+            indices_by_blocks_pert=indices_by_blocks_pert,
+            learner=learner,
+            alpha_ci=alpha_ci,
+            alpha_inv=alpha_inv,
+        )
+        for i in range(n_bootstraps)
+    ]
+
+    print(f"Starting {n_bootstraps} bootstraps on {n_jobs} cores …")
+    t0 = time.perf_counter()
+    with Parallel(n_jobs=n_jobs, prefer="processes", return_as="generator_unordered") as pool, tqdm(total=n_bootstraps) as bar:
+        results = []
+        for res in pool(delayed(BootstrapPlan.run)(p) for p in plans):
+            results.append(res)
+            bar.update()
+    elapsed = time.perf_counter() - t0
+    print(f"Finished in {elapsed:,.1f} s")
+
+    # Bootstrap aggregation
+    bagged_A = np.zeros((len(flow_vars), len(flow_vars)), dtype=float)
+    if pert_Xs is not None:
+        bagged_targets = defaultdict(lambda: np.zeros(len(flow_vars), dtype=float))
+
+    for res in results:
+        keep = res["keep"]
+        bagged_A[np.ix_(keep, keep)] += res["A"]
+        if "targets" in res:
+            for i, tset in enumerate(res["targets"]):
+                bagged_targets[i][list(tset)] += 1
+
+    bagged_A /= n_bootstraps
+    if pert_Xs is not None:
+        bagged_targets = {k: v / n_bootstraps for k, v in bagged_targets.items()}
+
+    # Store output
+    adata.uns[flowsig_network_key]["network"] = (
+        {
             "flow_vars": flow_vars,
-            "adjacency": bagged_adjacency,
+            "adjacency": bagged_A,
+            "perturbed_targets": list(bagged_targets.values()),
         }
-
-    # An undirected CPDAG edge occupies both directions, but is one observation.
-    edge_support = np.zeros_like(bagged_adjacency)
-    for result in bootstrap_results:
-        keep = result["nonzero_flow_vars_indices"]
-        adjacency = result["adjacency_cpdag"]
-        edge_support[np.ix_(keep, keep)] += (adjacency != 0) | (adjacency.T != 0)
-    network_results["edge_support"] = edge_support / float(n_bootstraps)
-    adata.uns[flowsig_key]["network"] = network_results
+        if pert_Xs is not None
+        else {"flow_vars": flow_vars, "adjacency": bagged_A}
+    )

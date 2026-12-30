@@ -103,6 +103,9 @@ def embed(
     import os
     from pathlib import Path
     import anndata as ad
+    from huggingface_hub.errors import GatedRepoError
+    import huggingface_hub.constants as hf_constants
+    was_offline = hf_constants.HF_HUB_OFFLINE
 
     # NOTE: LazySlide only applies its `{name}_{tile_key}` naming when
     # ``key_added`` is ``None``. If the caller hands us a short name we
@@ -127,9 +130,7 @@ def embed(
         wsi.tables[effective_table_key] = ad.read_h5ad(cache_path)
         return wsi
 
-    zs.tl.feature_extraction(
-        wsi,
-        model=model,
+    _extract_kwargs = dict(
         model_path=model_path,
         tile_key=tile_key,
         key_added=lazyslide_key,
@@ -142,7 +143,51 @@ def embed(
         **kwargs,
     )
     try:
+        zs.tl.feature_extraction(wsi, model=model, **_extract_kwargs)
+    except GatedRepoError as gated_exc:
+        # Gated backbones (GigaPath, UNI2, CONCH, Virchow2) answer every
+        # metadata HEAD with 403 — even for files already staged in the local
+        # HuggingFace cache — and timm's ``hf_hub:`` loader only swallows
+        # ``EntryNotFoundError``. A fully cached model therefore still fails
+        # to load. Retrying with the hub pinned to its own cache skips the
+        # request; nothing is fetched, so this cannot mask a missing download.
+        if was_offline:
+            raise
+        _set_hf_offline(True)
+        try:
+            zs.tl.feature_extraction(wsi, model=model, **_extract_kwargs)
+        except Exception as offline_exc:
+            raise RuntimeError(
+                f"'{model}' is a gated backbone whose weights are not in the "
+                f"local HuggingFace cache ({hf_constants.HF_HUB_CACHE}), so it "
+                f"cannot be loaded without hub access. Pre-download the "
+                f"weights into HF_HOME, or pass token=. "
+                f"Offline attempt failed with "
+                f"{type(offline_exc).__name__}: {offline_exc}"
+            ) from gated_exc
+        finally:
+            _set_hf_offline(was_offline)
+    try:
         wsi.tables[effective_table_key].write_h5ad(cache_path)
     except Exception:
         pass
     return wsi
+
+
+def _set_hf_offline(offline: bool) -> None:
+    """Toggle HuggingFace hub offline mode at runtime.
+
+    The hub implements offline mode as an ``OfflineAdapter`` mounted on its
+    ``requests.Session`` *when that session is created*, and the session is
+    cached per thread. Flipping ``constants.HF_HUB_OFFLINE`` alone therefore
+    has no effect once any request has been made — the session cache must be
+    reset for the new adapter to take effect.
+    """
+    import huggingface_hub.constants as hf_constants
+
+    if hf_constants.HF_HUB_OFFLINE == offline:
+        return
+    hf_constants.HF_HUB_OFFLINE = offline
+    from huggingface_hub import configure_http_backend
+
+    configure_http_backend()  # rebuild sessions from ``constants``

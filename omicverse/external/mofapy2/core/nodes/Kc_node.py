@@ -3,9 +3,10 @@ from __future__ import division
 import scipy as s
 import numpy as np
 
-from .variational_nodes import *
-from ..gp_utils import *
-from .. import gpu_utils
+from ...core.nodes.variational_nodes import *
+from ...core.gp_utils import *
+from ...core import gpu_utils
+
 
 class Kc_Node(Node):
     """

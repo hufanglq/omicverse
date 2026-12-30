@@ -177,16 +177,16 @@ def optim_palette(adata,basis,colors,palette=None,**kwargs):
     """
 
     try:
-        import spaco
+        from ..external import spaco
         #print('mofax have been install version:',mfx.__version__)
-    except ImportError:
+    except ImportError as exc:
         raise ImportError(
-            'Please install the spaco: `pip install spaco-release`.'
-        )
+            'spaco requires `colormath` and `pyciede2000`: `pip install colormath pyciede2000`.'
+        ) from exc
     
     adata.obs[colors]=adata.obs[colors].astype('category')
 
-    if (adata.uns[f'{colors}_colors'] is None) and (palette is None):
+    if (adata.uns.get(f'{colors}_colors') is None) and (palette is None):
         if len(adata.obs[colors].cat.categories)>28:
             palette_t=palette_112[:len(list(set(adata.obs[colors].tolist())))]
         else:
@@ -197,7 +197,6 @@ def optim_palette(adata,basis,colors,palette=None,**kwargs):
     else:
         palette_t=adata.uns[f'{colors}_colors']
         
-    import spaco
     color_mapping = spaco.colorize(
         cell_coordinates=adata.obsm[basis],
         cell_labels=adata.obs[colors],

@@ -441,11 +441,18 @@ def cosg(
         # One multithreaded pass of per-group sums replaces the transpose,
         # normalisation and sparse product; scores are identical.
         from anndataoom_fast._omicverse import ov_cosg
-        return ov_cosg(adata, groupby=groupby, groups=groups, mu=mu,
+        _ov_cosg_ret = ov_cosg(adata, groupby=groupby, groups=groups, mu=mu,
                        remove_lowly_expressed=remove_lowly_expressed,
                        expressed_pct=expressed_pct, n_genes_user=n_genes_user,
                        key_added=key_added, calculate_logfoldchanges=calculate_logfoldchanges,
                        use_raw=use_raw, layer=layer, reference=reference, copy=copy)
+        # The C++ kernel writes the same layout as the Python path (pvals as a
+        # bare 2-D array), so apply the scanpy-compat normalisation here too.
+        _cosg_scanpy_compat(
+            _ov_cosg_ret if copy else adata,
+            key_added if key_added is not None else 'rank_genes_groups',
+        )
+        return _ov_cosg_ret
     adata = adata.copy() if copy else adata
         
     if layer is not None:
@@ -653,11 +660,12 @@ def cosg(
     )
     # Convert structured arrays to DataFrames for easier downstream use
     for cluster_key, cluster_val in list(adata.uns[key_added].items()):
-        try:
-            if isinstance(cluster_val, np.ndarray) and getattr(cluster_val, "dtype", None) is not None and cluster_val.dtype.names:
-                adata.uns[key_added][cluster_key] = pd.DataFrame(cluster_val)
-        except Exception:
-            continue
+        if cluster_key != 'names':
+            try:
+                if isinstance(cluster_val, np.ndarray) and getattr(cluster_val, "dtype", None) is not None and cluster_val.dtype.names:
+                    adata.uns[key_added][cluster_key] = pd.DataFrame(cluster_val)
+            except Exception:
+                continue
     # Safeguard pvals storage: some pipelines may not populate rank_genes_groups; fall back to zeros
     try:
         adata.uns[key_added]['pvals']=adata.uns['rank_genes_groups']['pvals']
@@ -673,6 +681,10 @@ def cosg(
             adata.uns[key_added]['pvals'] = None
             adata.uns[key_added]['pvals_adj'] = None
 
+    # Make the result consumable by scanpy's rank_genes_groups_df / dotplot
+    # (group names as column labels on every field; see helper below).
+    _cosg_scanpy_compat(adata, key_added)
+
     # Ensure a consistent key for downstream consumers expecting 'cosg' or 'cosg_markers'
     if key_added != 'cosg':
         adata.uns['cosg'] = adata.uns.get(key_added, adata.uns.get('cosg', {}))
@@ -685,3 +697,50 @@ def cosg(
         
     ### Return the result
     return adata if copy else None
+
+
+def _cosg_scanpy_compat(adata, key):
+    """Normalise ``adata.uns[key]`` for scanpy's rank_genes_groups consumers.
+
+    ``scanpy.get.rank_genes_groups_df`` (used by
+    ``sc.pl.rank_genes_groups_dotplot``) builds
+    ``pd.DataFrame(adata.uns[key][c])[group]`` for every field in
+    ``names / scores / logfoldchanges / pvals / pvals_adj`` -- so **all** of them
+    must expose the group names as column labels.
+
+    COSG writes ``names/scores/logfoldchanges`` as DataFrames whose columns are
+    the groups, but ``pvals/pvals_adj`` as bare 2-D arrays with positional
+    columns, which makes that lookup raise
+    ``KeyError: None of [Index([...])] are in the [columns]``. This helper
+    converts the bare arrays to group-labelled DataFrames. When
+    ``calculate_logfoldchanges=False`` there is no ``logfoldchanges`` field at
+    all, and scanpy still asks for it, so a NaN placeholder is added.
+
+    Operates in place; safe to call more than once.
+    """
+    if key not in adata.uns:
+        return
+    block = adata.uns[key]
+    names_obj = block.get('names')
+    if isinstance(names_obj, pd.DataFrame):
+        groups = list(names_obj.columns)
+    elif getattr(getattr(names_obj, 'dtype', None), 'names', None):
+        groups = list(names_obj.dtype.names)
+    else:
+        return
+    if 'logfoldchanges' not in block:
+        block['logfoldchanges'] = pd.DataFrame(
+            np.full((len(names_obj), len(groups)), np.nan, dtype='float32'),
+            columns=groups,
+        )
+    for field in ('names', 'scores', 'logfoldchanges', 'pvals', 'pvals_adj'):
+        val = block.get(field)
+        if val is None:
+            continue
+        if isinstance(val, pd.DataFrame):
+            if list(val.columns) != groups:
+                block[field] = pd.DataFrame(np.asarray(val), columns=groups)
+            continue
+        arr = np.asarray(val)
+        if arr.ndim == 2 and arr.shape[1] == len(groups):
+            block[field] = pd.DataFrame(arr, columns=groups)

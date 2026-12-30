@@ -10,216 +10,460 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Read and parse GTF genomic annotation files into DataFrames or dicts."""
+
 import logging
-import subprocess
-import sys
+import warnings
 from os.path import exists
 
-# Auto-install polars if not available
-try:
-    import polars
-except ImportError:
-    logger = logging.getLogger(__name__)
-    logger.info("Polars not found. Installing polars...")
-    try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "polars"])
-        import polars
-        logger.info("Polars installed successfully!")
-    except Exception as e:
-        print(
-            f"Failed to install polars automatically: {e}\n"
-            "Please install manually: pip install polars"
-        )
-        polars = None
-
-from .attribute_parsing import expand_attribute_strings
+from ._polars import require_polars
+from .attribute_parsing import ATTRIBUTE_PATTERN, expand_attribute_strings
+from .columns import REQUIRED_COLUMNS as REQUIRED_COLUMNS
+from .completeness import (
+    DEFAULT_REQUIRED_CODING_FEATURES,
+    attach_transcript_completeness,
+)
 from .parsing_error import ParsingError
 
-
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-"""
-Columns of a GTF file:
-
-    seqname   - name of the chromosome or scaffold; chromosome names
-                without a 'chr' in Ensembl (but sometimes with a 'chr'
-                elsewhere)
-    source    - name of the program that generated this feature, or
-                the data source (database or project name)
-    feature   - feature type name.
-                Features currently in Ensembl GTFs:
-                    gene
-                    transcript
-                    exon
-                    CDS
-                    Selenocysteine
-                    start_codon
-                    stop_codon
-                    UTR
-                Older Ensembl releases may be missing some of these features.
-    start     - start position of the feature, with sequence numbering
-                starting at 1.
-    end       - end position of the feature, with sequence numbering
-                starting at 1.
-    score     - a floating point value indiciating the score of a feature
-    strand    - defined as + (forward) or - (reverse).
-    frame     - one of '0', '1' or '2'. Frame indicates the number of base pairs
-                before you encounter a full codon. '0' indicates the feature
-                begins with a whole codon. '1' indicates there is an extra
-                base (the 3rd base of the prior codon) at the start of this feature.
-                '2' indicates there are two extra bases (2nd and 3rd base of the
-                prior exon) before the first codon. All values are given with
-                relation to the 5' end.
-    attribute - a semicolon-separated list of tag-value pairs (separated by a space),
-                providing additional information about each feature. A key can be
-                repeated multiple times.
-
-(from ftp://ftp.ensembl.org/pub/release-75/gtf/homo_sapiens/README)
-"""
-
-REQUIRED_COLUMNS = [
-    "seqname",
-    "source",
-    "feature",
-    "start",
-    "end",
-    "score",
-    "strand",
-    "frame",
-    "attribute",
-]
-
-
-DEFAULT_COLUMN_DTYPES = {
-    "seqname": polars.Categorical, 
-    "source": polars.Categorical, 
-    
-    "start": polars.Int64,
-    "end": polars.Int64,
-    "score": polars.Float32,
-
-    "feature": polars.Categorical, 
-    "strand": polars.Categorical, 
-    "frame": polars.UInt32,
+# GENCODE GTFs use *_type where Ensembl GTFs use *_biotype. Pass this
+# (or a superset) as `attribute_aliases` to read_gtf to normalize a
+# GENCODE-format GTF onto the Ensembl column names that downstream
+# tools like pyensembl expect.
+GENCODE_BIOTYPE_ALIASES = {
+    "gene_type": "gene_biotype",
+    "transcript_type": "transcript_biotype",
 }
 
+
+# Ensembl-style attribute columns that are always integer-valued when
+# present. read_gtf casts these from string to pandas nullable Int64 by
+# default; pass cast_version_columns=False to keep them as strings.
+INTEGER_VERSION_COLUMNS = (
+    "gene_version",
+    "transcript_version",
+    "protein_version",
+    "exon_version",
+)
+
+
 def parse_with_polars_lazy(
-        filepath_or_buffer,
-        split_attributes=True,
-        features=None,
-        fix_quotes_columns=["attribute"]):
-    # use a global string cache so that all strings get intern'd into
-    # a single numbering system
-    polars.enable_string_cache()
-    kwargs = dict(
-        has_header=False,
-        separator="\t",
-        comment_prefix="#",
-        null_values=".",
-        schema_overrides=DEFAULT_COLUMN_DTYPES)
-    try:
-        df = polars.read_csv(
-                filepath_or_buffer,
-                new_columns=REQUIRED_COLUMNS,
-                **kwargs).lazy()
-    except polars.exceptions.ShapeError:
-        raise ParsingError("Wrong number of columns")
+    filepath_or_buffer, split_attributes=True, features=None, fix_quotes_columns=None
+):
+    """Deprecated: read eagerly and return an optional Polars LazyFrame.
 
-    df = df.with_columns([
-        polars.col("frame").fill_null(0),
-        polars.col("attribute").str.replace_all('"', "'")
-    ])
-    
-    for fix_quotes_column in fix_quotes_columns:
-        # Catch mistaken semicolons by replacing "xyz;" with "xyz"
-        # Required to do this since the Ensembl GTF for Ensembl
-        # release 78 has mistakes such as:
-        #   gene_name = "PRAMEF6;" transcript_name = "PRAMEF6;-201"
-        df = df.with_columns([
-            polars.col(fix_quotes_column).str.replace(';\"', '\"').str.replace(";-", "-")
-        ])
+    Despite its name, the whole file is read before this function returns,
+    so nothing is scanned lazily. The exact equivalent is
+    ``polars.from_pandas(parse_gtf(...)).lazy()``, which keeps the unexpanded
+    ``attribute`` and ``attribute_split`` columns this function returns. For
+    attributes expanded into columns (with read_gtf's version-column casts),
+    use ``read_gtf(..., result_type="polars").lazy()`` instead.
+    Install ``gtfparse[polars]`` to use this compatibility adapter.
 
-    if features is not None:
-        features = sorted(set(features))
-        df = df.filter(polars.col("feature").is_in(features))
+    Deprecated since 3.2.0; will be removed in gtfparse 4.0.
 
+    Parameters
+    ----------
+    filepath_or_buffer, split_attributes, features, fix_quotes_columns
+        Passed to parse_gtf unchanged.
 
-    if split_attributes:
-        df = df.with_columns([
-            polars.col("attribute").str.split(";").alias("attribute_split")
-        ])
-    return df
+    Returns
+    -------
+    polars.LazyFrame
+        A lazy view of the frame parse_gtf returns, already held in memory.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
+    """
+    polars = require_polars()
+    warnings.warn(
+        "parse_with_polars_lazy is deprecated and will be removed in gtfparse 4.0. "
+        "It reads the whole file eagerly; the exact equivalent is "
+        "polars.from_pandas(parse_gtf(...)).lazy(). For expanded attribute "
+        'columns use read_gtf(..., result_type="polars").lazy().',
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return polars.from_pandas(
+        parse_gtf(filepath_or_buffer, split_attributes, features, fix_quotes_columns)
+    ).lazy()
+
 
 def parse_gtf(
-        filepath_or_buffer, 
-        split_attributes=True, 
-        features=None,
-        fix_quotes_columns=["attribute"]):
-    df_lazy = parse_with_polars_lazy(
-        filepath_or_buffer=filepath_or_buffer,
-        split_attributes=split_attributes,
-        features=features,
-        fix_quotes_columns=fix_quotes_columns)
-    return df_lazy.collect()
+    filepath_or_buffer,
+    split_attributes=True,
+    features=None,
+    fix_quotes_columns=None,
+    *,
+    progress_callback=None,
+):
+    """Read the fixed GTF columns, preserving raw attribute text.
+
+    Parameters
+    ----------
+    filepath_or_buffer : str, path-like, or binary/text buffer
+        GTF file (may be gzip compressed) or an open stream such as StringIO.
+
+    split_attributes : bool
+        If True, add an ``attribute_split`` list column with the quoted
+        key/value pairs of each row's attribute field kept intact.
+
+    features : set of str or None
+        Keep only rows whose ``feature`` is in this set.
+
+    fix_quotes_columns : list of str or None
+        Legacy semicolon cleanup for these columns; disabled by default.
+
+    progress_callback : callable, optional
+        Follows read_gtf's callback contract and emits only the ``read`` stage.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per feature with the nine columns in ``REQUIRED_COLUMNS``,
+        plus ``attribute_split`` when requested.
+
+    Raises
+    ------
+    ParsingError
+        If the input is empty or a line is malformed.
+    """
+    from ._read_csv import read_fixed_columns
+
+    if progress_callback is not None:
+        progress_callback("read", 0, None)
+    # Apply the normal filter before conversion so discarded null coordinates
+    # do not change the retained columns' integer dtypes. Opt-in quote cleanup
+    # can change feature names, so preserve its order ahead of filtering.
+    read_features = None if fix_quotes_columns else features
+    df = read_fixed_columns(filepath_or_buffer, features=read_features)
+    for name in fix_quotes_columns or ():
+        df[name] = (
+            df[name]
+            .str.replace(';"', '"', n=1, regex=False)
+            .str.replace(";-", "-", n=1, regex=False)
+        )
+    if features is not None and fix_quotes_columns:
+        df = df.loc[df["feature"].isin(set(features))].reset_index(drop=True)
+    if split_attributes:
+        df["attribute_split"] = df["attribute"].str.findall(ATTRIBUTE_PATTERN)
+    if progress_callback is not None:
+        progress_callback("read", len(df), len(df))
+    return df
+
 
 def parse_gtf_pandas(*args, **kwargs):
-    return parse_gtf(*args, **kwargs).to_pandas()
+    """Deprecated: like parse_gtf, also reporting a ``convert`` progress stage.
 
-    
-def parse_gtf_and_expand_attributes(
-        filepath_or_buffer,
-        restrict_attribute_columns=None,
-        features=None):
+    Kept for compatibility from when parse_gtf returned Polars; parse_gtf now
+    returns pandas itself, so the conversion stage does no work. Use
+    parse_gtf instead. The ``convert`` progress events are still emitted
+    while this function remains.
+
+    Deprecated since 3.2.0; will be removed in gtfparse 4.0.
+
+    Parameters
+    ----------
+    *args, **kwargs
+        Passed to parse_gtf unchanged, including ``progress_callback``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The same frame parse_gtf returns.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
     """
-    Parse lines into column->values dictionary and then expand
+    warnings.warn(
+        "parse_gtf_pandas is deprecated and will be removed in gtfparse 4.0. "
+        "Use parse_gtf, which returns the same pandas DataFrame but does not "
+        "emit the no-op 'convert' progress events.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    df = parse_gtf(*args, **kwargs)
+    progress_callback = kwargs.get("progress_callback")
+    if progress_callback is not None:
+        progress_callback("convert", 0, None)
+    result = df
+    if progress_callback is not None:
+        progress_callback("convert", len(result), len(result))
+    return result
+
+
+_ATTRIBUTE_BATCH_SIZE = 250_000
+
+
+def _expand_attributes_as_arrow(attributes, usecols, progress_callback):
+    """Keep temporary Python values bounded while retaining Arrow column chunks."""
+    import pyarrow as pa
+
+    total = len(attributes)
+    columns = {}
+    string_type = pa.large_string()
+    empty = pa.scalar("", type=string_type)
+    if progress_callback is not None:
+        progress_callback("attributes", 0, total)
+
+    def report(stage, completed, _total):
+        absolute = start + completed
+        if completed and (absolute % 10_000 == 0 or absolute == total):
+            progress_callback(stage, absolute, total)
+
+    for start in range(0, total, _ATTRIBUTE_BATCH_SIZE):
+        stop = min(start + _ATTRIBUTE_BATCH_SIZE, total)
+        values = attributes.iloc[start:stop].to_numpy(dtype=object, na_value=None)
+        expanded = expand_attribute_strings(
+            values,
+            usecols=usecols,
+            progress_callback=report if progress_callback is not None else None,
+        )
+        del values
+        missing = columns.keys() - expanded.keys()
+        if missing:
+            blank = pa.repeat(empty, stop - start)
+            for name in missing:
+                columns[name].append(blank)
+        prefix = None
+        for name in list(expanded):
+            if name not in columns:
+                if start and prefix is None:
+                    prefix = pa.repeat(empty, start)
+                columns[name] = [prefix] if start else []
+            columns[name].append(pa.array(expanded.pop(name), type=string_type))
+    return {name: pa.chunked_array(chunks, type=string_type) for name, chunks in columns.items()}
+
+
+def parse_gtf_and_expand_attributes(
+    filepath_or_buffer, restrict_attribute_columns=None, features=None, *, progress_callback=None
+):
+    """
+    Parse a GTF into a pandas DataFrame and then expand
     the 'attribute' column into multiple columns. This expansion happens
     by replacing strings of semi-colon separated key-value values in the
     'attribute' column with one column per distinct key, with a list of
-    values for each row (using None for rows where key didn't occur).
+    values for each row (using empty strings for rows where the key didn't occur).
+
+    An attribute that would replace a fixed GTF column raises ParsingError.
 
     Parameters
     ----------
     filepath_or_buffer : str or buffer object
-
-    chunksize : int
 
     restrict_attribute_columns : list/set of str or None
         If given, then only use these attribute columns.
 
     features : set or None
         Ignore entries which don't correspond to one of the supplied features
+
+    progress_callback : callable, optional
+        Follows read_gtf's callback contract, emitting read and attributes stages.
     """
+    import pandas as pd
+
     df = parse_gtf(
-        filepath_or_buffer=filepath_or_buffer, 
+        filepath_or_buffer=filepath_or_buffer,
         features=features,
-        split_attributes=True)
-    if type(restrict_attribute_columns) is str:
+        split_attributes=False,
+        progress_callback=progress_callback,
+    )
+    if isinstance(restrict_attribute_columns, str):
         restrict_attribute_columns = {restrict_attribute_columns}
     elif restrict_attribute_columns:
         restrict_attribute_columns = set(restrict_attribute_columns)
-    df.drop_in_place("attribute")
-    attribute_pairs = df.drop_in_place("attribute_split")
-    return df.with_columns([
-        polars.Series(k, vs)
-        for (k, vs) in 
-        expand_attribute_strings(attribute_pairs).items()
-        if restrict_attribute_columns is None or k in restrict_attribute_columns
-    ])
-    
+    attributes = df.pop("attribute")
+    string_dtype = pd.Series([""]).dtype
+    arrow_strings = isinstance(string_dtype, pd.StringDtype) and string_dtype.storage == "pyarrow"
+    if arrow_strings:
+        expanded = _expand_attributes_as_arrow(
+            attributes, restrict_attribute_columns, progress_callback
+        )
+    else:
+        expanded = expand_attribute_strings(
+            attributes.to_numpy(dtype=object, na_value=None),
+            usecols=restrict_attribute_columns,
+            progress_callback=progress_callback,
+        )
+    # Release raw strings before assembling the final pandas columns.
+    del attributes
+    collisions = sorted(set(expanded).intersection(REQUIRED_COLUMNS))
+    if collisions:
+        raise ParsingError(
+            f"Attributes conflict with fixed GTF columns {', '.join(collisions)}. "
+            "Use read_gtf(..., expand_attribute_column=False) to preserve the raw attributes."
+        )
+    for name in list(expanded):
+        values = expanded.pop(name)
+        if arrow_strings:
+            values = pd.array(values, dtype=string_dtype)
+        df[name] = values
+    return df
+
+
+def _apply_attribute_aliases(result_df, attribute_aliases):
+    """
+    Return the normalized frame and the renames actually applied.
+
+    For each (alias -> canonical) pair, in iteration order:
+      * if only the alias is present, rename it to the canonical name.
+      * if both are present, drop the alias and warn (canonical wins).
+      * if neither is present, do nothing.
+
+    When two aliases target the same canonical (e.g. both ``gene_type``
+    and a hypothetical ``gene_kind`` map to ``gene_biotype``), the first
+    rename in iteration order wins; subsequent aliases targeting an
+    already-renamed canonical are treated as collisions, dropped, and
+    warned about.
+    """
+    if not attribute_aliases:
+        return result_df, {}
+    columns_present = set(result_df.columns)
+    rename_map = {}
+    drop_aliases = []
+    for alias, canonical in attribute_aliases.items():
+        if alias not in columns_present:
+            continue
+        if alias in REQUIRED_COLUMNS or canonical in REQUIRED_COLUMNS:
+            raise ValueError(
+                f"Attribute alias {alias!r} -> {canonical!r} involves a fixed GTF column"
+            )
+        if canonical in columns_present:
+            logger.warning(
+                "Both alias column '%s' and canonical column '%s' are present; "
+                "dropping alias and keeping canonical values.",
+                alias,
+                canonical,
+            )
+            drop_aliases.append(alias)
+        else:
+            rename_map[alias] = canonical
+            # Reflect the rename in the running column set so a later
+            # alias mapping to the same canonical sees the collision
+            # instead of silently producing a duplicate-named column.
+            columns_present.discard(alias)
+            columns_present.add(canonical)
+    if drop_aliases:
+        result_df = result_df.drop(columns=drop_aliases)
+    if rename_map:
+        result_df = result_df.rename(columns=rename_map)
+    return result_df, rename_map
+
+
+def _cast_version_columns(result_df, version_columns=INTEGER_VERSION_COLUMNS):
+    """
+    Cast known Ensembl *_version attribute columns from strings to
+    pandas nullable Int64 in-place. Missing/empty values become pd.NA.
+    """
+    import pandas as pd
+
+    for column_name in version_columns:
+        if column_name not in result_df.columns:
+            continue
+        result_df[column_name] = pd.to_numeric(
+            result_df[column_name].replace("", None), errors="coerce"
+        ).astype("Int64")
+    return result_df
+
+
+def _expand_parse_usecols(usecols, attribute_aliases, flag_incomplete_transcripts):
+    """Expand parse-time usecols to retain alias and completeness columns."""
+    if usecols is None:
+        return None
+    usecols_set = set(usecols)
+    expanded_usecols = set(usecols_set)
+    if attribute_aliases:
+        for alias, canonical in attribute_aliases.items():
+            if canonical in usecols_set:
+                expanded_usecols.add(alias)
+    if flag_incomplete_transcripts:
+        expanded_usecols.update({"feature", "transcript_id"})
+    return expanded_usecols if expanded_usecols != usecols_set else usecols
+
+
+def _apply_column_conversions(result_df, column_converters, column_cast_types):
+    """Apply user-supplied column converter functions and dtype casts."""
+    converters = {} if column_converters is None else column_converters
+    cast_types = {} if column_cast_types is None else column_cast_types
+    if not converters and not cast_types:
+        return result_df
+
+    def wrap_to_always_accept_none(f):
+        def wrapped_fn(x):
+            if x is None or x == "":
+                return None
+            return f(x)
+
+        return wrapped_fn
+
+    column_names = set(converters).union(cast_types)
+    for column_name in column_names:
+        if column_name in converters:
+            column_fn = wrap_to_always_accept_none(converters[column_name])
+            result_df[column_name] = result_df[column_name].apply(column_fn)
+
+        if column_name in cast_types:
+            column_type = cast_types[column_name]
+            result_df[column_name] = result_df[column_name].astype(column_type)
+    return result_df
+
+
+def _infer_biotype_from_source(result_df):
+    """Infer missing gene/transcript biotype columns from Ensembl source values."""
+    unique_source_values = set(result_df["source"])
+    if "protein_coding" in unique_source_values:
+        column_names = set(result_df.columns)
+        # Disambiguate between the two biotypes by checking if
+        # gene_biotype is already present in another column. If it is,
+        # the 2nd column is the transcript_biotype (otherwise, it's the
+        # gene_biotype)
+        if "gene_biotype" not in column_names:
+            logger.info("Using column 'source' to replace missing 'gene_biotype'")
+            result_df["gene_biotype"] = result_df["source"]
+        if "transcript_biotype" not in column_names:
+            logger.info("Using column 'source' to replace missing 'transcript_biotype'")
+            result_df["transcript_biotype"] = result_df["source"]
+    return result_df
+
+
+def _project_usecols(result_df, usecols, flag_incomplete_transcripts):
+    """Select requested usecols (plus completeness columns if enabled)."""
+    column_names = set(result_df.columns)
+    requested = list(usecols)
+    if flag_incomplete_transcripts:
+        for col in (
+            *(f"has_{feat.lower()}" for feat in DEFAULT_REQUIRED_CODING_FEATURES),
+            "transcript_complete",
+        ):
+            if col not in requested:
+                requested.append(col)
+    valid_columns = [c for c in requested if c in column_names]
+    return result_df[valid_columns]
+
 
 def read_gtf(
-        filepath_or_buffer,
-        expand_attribute_column=True,
-        infer_biotype_column=False,
-        column_converters={},
-        column_cast_types={},
-        usecols=None,
-        features=None,
-        result_type='polars'):
+    filepath_or_buffer,
+    expand_attribute_column=True,
+    infer_biotype_column=False,
+    column_converters=None,
+    column_cast_types=None,
+    usecols=None,
+    features=None,
+    result_type="pandas",
+    attribute_aliases=None,
+    cast_version_columns=True,
+    *,
+    flag_incomplete_transcripts=False,
+    progress_callback=None,
+):
     """
-    Parse a GTF into a dictionary mapping column names to sequences of values.
+    Parse a GTF into a Polars DataFrame, pandas DataFrame, or dictionary.
 
     Parameters
     ----------
@@ -230,7 +474,10 @@ def read_gtf(
     expand_attribute_column : bool
         Replace strings of semi-colon separated key-value values in the
         'attribute' column with one column per distinct key, with a list of
-        values for each row (using None for rows where key didn't occur).
+        values for each row (using empty strings for rows where the key didn't occur).
+        A collision with a fixed field or the raw column name ``attribute`` raises
+        ParsingError. Set this option
+        to False to keep both the fixed fields and the raw attribute text.
 
     infer_biotype_column : bool
         Due to the annoying ambiguity of the second GTF column across multiple
@@ -244,8 +491,8 @@ def read_gtf(
 
     column_cast_types : dict, optional
         Dictionary mapping column names to dtypes. Will cast columns to given
-        Polars types.
-    
+        pandas-compatible types.
+
     usecols : list of str or None
         Restrict which columns are loaded to the give set. If None, then
         load all columns.
@@ -253,87 +500,116 @@ def read_gtf(
     features : set of str or None
         Drop rows which aren't one of the features in the supplied set
 
-    result_type : One of 'polars', 'pandas', or 'dict'
-        Default behavior is to return a Polars DataFrame, but will convert to 
-        Pandas DataFrame or dictionary if specified.
+    result_type : One of 'pandas', 'dict', or 'polars' (requires the optional extra)
+        Return a pandas DataFrame by default. Polars output requires
+        ``pip install 'gtfparse[polars]'``; dictionary output is also supported.
+
+    attribute_aliases : dict of str -> str, optional
+        Maps alias attribute names onto canonical ones. After attributes
+        are expanded into columns, each alias column is renamed to its
+        canonical name when the canonical column is absent. If both are
+        present the alias is dropped and a warning is logged. Pass
+        `GENCODE_BIOTYPE_ALIASES` to normalize a GENCODE GTF's
+        `gene_type`/`transcript_type` onto Ensembl's
+        `gene_biotype`/`transcript_biotype`.
+
+    cast_version_columns : bool
+        When True (default), cast the well-known integer version
+        attribute columns (`gene_version`, `transcript_version`,
+        `protein_version`, `exon_version`) from strings to pandas
+        nullable Int64 when present. Explicit `column_converters` and
+        `column_cast_types` take precedence for their columns. Set to
+        False to skip all automatic version casts.
+
+    flag_incomplete_transcripts : bool, optional
+        When True, aggregate over rows sharing ``transcript_id`` and attach
+        nullable boolean columns ``has_start_codon``, ``has_stop_codon``, and
+        ``transcript_complete``. A transcript with ``CDS`` rows is complete
+        when both ``start_codon`` and ``stop_codon`` rows are present;
+        non-coding transcripts (without ``CDS``) are marked complete; rows
+        without a ``transcript_id`` receive ``pd.NA``. Requires
+        ``expand_attribute_column=True``. Defaults to False.
+
+    progress_callback : callable, optional
+        Called synchronously as ``callback(stage, completed, total)``. Counts
+        are rows retained after feature filtering. Stages occur in order:
+        ``read``, ``attributes`` (if expanded), and ``convert``. Read and convert
+        emit ``(stage, 0, None)`` before work and ``(stage, rows, rows)`` after
+        success; None means the total is unknown, so show an indeterminate
+        indicator. Attribute expansion reports a known total at the start,
+        every 10,000 rows, and at completion (one event for zero rows).
+        Exceptions, including those raised by the callback, propagate without
+        reporting completion of the failed stage. Default: no callback or UI.
     """
-    if type(filepath_or_buffer) is str and not exists(filepath_or_buffer):
+    if result_type not in ("polars", "pandas", "dict"):
+        raise ValueError("result_type must be one of 'polars', 'pandas', or 'dict'")
+    if result_type == "polars":
+        require_polars()
+    if flag_incomplete_transcripts and not expand_attribute_column:
+        raise ValueError("flag_incomplete_transcripts=True requires expand_attribute_column=True")
+    if isinstance(filepath_or_buffer, str) and not exists(filepath_or_buffer):
         raise ValueError("GTF file does not exist: %s" % filepath_or_buffer)
+
+    # If usecols asks for a canonical column that's only present in the
+    # GTF under an alias name, expand the parse-time column filter to
+    # also pull the alias through — otherwise it gets dropped at parse
+    # time before _apply_attribute_aliases can see it. The end-of-function
+    # usecols filter still narrows the result down to the canonical name.
+    parse_usecols = _expand_parse_usecols(usecols, attribute_aliases, flag_incomplete_transcripts)
 
     if expand_attribute_column:
         result_df = parse_gtf_and_expand_attributes(
             filepath_or_buffer,
-            restrict_attribute_columns=usecols,
-            features=features)
+            restrict_attribute_columns=parse_usecols,
+            features=features,
+            progress_callback=progress_callback,
+        )
     else:
-        result_df = parse_gtf(result_df, features=features)
+        # When the caller opts out of attribute expansion they want the raw
+        # 'attribute' column verbatim — no need to also produce the
+        # 'attribute_split' helper that parse_gtf adds by default.
+        result_df = parse_gtf(
+            filepath_or_buffer,
+            features=features,
+            split_attributes=False,
+            progress_callback=progress_callback,
+        )
 
-    # converting back to pandas here because Polars bugs manifest
-    # as `pyo3_runtime.PanicException: assertion `left == right` failed: impl error`
-    # and are generally insane to chase down
-    result_df = result_df.to_pandas()
-    if column_converters or column_cast_types:
-        def wrap_to_always_accept_none(f):
-            def wrapped_fn(x):
-                if x is None or x == "":
-                    return None
-                else:
-                    return f(x)
-            return wrapped_fn
+    if progress_callback is not None:
+        progress_callback("convert", 0, None)
+    result_df = _apply_column_conversions(result_df, column_converters, column_cast_types)
 
-        column_names = set(column_converters.keys()).union(column_cast_types.keys())
-        # Only process columns that actually exist in the DataFrame
-        existing_columns = set(result_df.columns)
-        for column_name in column_names:
-            if column_name not in existing_columns:
-                logging.warning(f"Column '{column_name}' not found in DataFrame, skipping converter")
-                continue
+    # Rename alias attribute columns onto their canonical names. Done before
+    # infer_biotype_column so an aliased gene_biotype/transcript_biotype is
+    # visible to the inference logic.
+    result_df, renames = _apply_attribute_aliases(result_df, attribute_aliases)
 
-            if column_name in column_converters:
-                # Convert categorical columns to object dtype first to avoid pandas
-                # categorical behavior where functions are applied to all categories.
-                # This prevents issues when Polars string cache causes categories
-                # to be shared across columns (e.g., 'havana' from source appearing
-                # in strand categories).
-                if hasattr(result_df[column_name].dtype, 'categories'):
-                    result_df[column_name] = result_df[column_name].astype(object)
+    # Cast Ensembl *_version columns from strings to nullable integers so
+    # downstream consumers (e.g. pyensembl) don't have to int(...) themselves.
+    if cast_version_columns:
+        explicit = set(column_converters or ()).union(column_cast_types or ())
+        converted = {renames.get(name, name) for name in explicit}
+        automatic = [name for name in INTEGER_VERSION_COLUMNS if name not in converted]
+        result_df = _cast_version_columns(result_df, automatic)
 
-                column_fn = wrap_to_always_accept_none(
-                    column_converters[column_name])
-                result_df[column_name] = result_df[column_name].apply(column_fn)
-
-            if column_name in column_cast_types:
-                column_type = column_cast_types[column_name]
-                result_df[column_name] = result_df[column_name].astype(column_type)
-            
     # Hackishly infer whether the values in the 'source' column of this GTF
     # are actually representing a biotype by checking for the most common
     # gene_biotype and transcript_biotype value 'protein_coding'
     if infer_biotype_column:
-        unique_source_values = set(result_df["source"])
-        if "protein_coding" in unique_source_values:
-            column_names = set(result_df.columns)
-            # Disambiguate between the two biotypes by checking if
-            # gene_biotype is already present in another column. If it is,
-            # the 2nd column is the transcript_biotype (otherwise, it's the
-            # gene_biotype)
-            if "gene_biotype" not in column_names:
-                logging.info("Using column 'source' to replace missing 'gene_biotype'")
-                result_df['gene_biotype'] = result_df['source']
-            if "transcript_biotype" not in column_names:
-                logging.info("Using column 'source' to replace missing 'transcript_biotype'")
-                result_df['transcript_biotype'] = result_df['source']
-                
-    if usecols is not None:
-        column_names = set(result_df.columns)
-        valid_columns = [c for c in usecols if c in column_names]
-        result_df = result_df[valid_columns]
+        result_df = _infer_biotype_from_source(result_df)
 
-    result = None
+    if flag_incomplete_transcripts:
+        result_df = attach_transcript_completeness(result_df)
+
+    if usecols is not None:
+        result_df = _project_usecols(result_df, usecols, flag_incomplete_transcripts)
+
     if result_type == "pandas":
         result = result_df
     elif result_type == "polars":
-        result = polars.from_pandas(result_df)
-    elif result_type == "dict":
+        result = require_polars().from_pandas(result_df)
+    else:
         result = result_df.to_dict()
+    if progress_callback is not None:
+        progress_callback("convert", len(result_df), len(result_df))
     return result

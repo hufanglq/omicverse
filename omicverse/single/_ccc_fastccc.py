@@ -8,7 +8,9 @@ permutations with the exact null law of a group mean, obtained by FFT
 convolution of the gene's whole-dataset expression histogram (normal
 approximation for groups of 30+ cells). It therefore needs no permutations
 and returns the same p-values on every run. The engine lives in
-``omicverse.external.fastccc`` and reproduces FastCCC 1.0.1 bit for bit.
+``omicverse.external.fastccc``, which implements FastCCC 1.1.0 (see the ``NOTICE``
+of that package). ``small_p_method="legacy"`` and ``quantile_method="grid"``
+reproduce the published FastCCC 1.0.1 numbers.
 """
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ LONG_COLUMNS = ["source", "target", "ligand", "receptor", "ligand_genes", "recep
 
 _ENGINE_KWARGS = ("single_unit_summary", "complex_aggregation", "LR_combination", "min_percentile", "cauchy",
                   "single_unit_summary_list", "complex_aggregation_list", "LR_combination_list", "use_DEG",
-                  "convert_type", "select_list", "filter_")
+                  "convert_type", "select_list", "filter_", "small_p_method", "quantile_method")
 
 
 def _resolve_db(cpdb_file_path):
@@ -99,7 +101,8 @@ def run(adata, *, groupby, species="human", layer=None, min_cells=10, n_perms=No
     ``'Q3'``, ``'Quantile_0.9'`` ...), ``complex_aggregation`` (``'Minimum'`` /
     ``'Average'``), ``LR_combination`` (``'Arithmetic'`` / ``'Geometric'``),
     ``min_percentile`` (0.1), ``cauchy`` (run every branch of the ``*_list``
-    arguments and Cauchy-combine), ``use_DEG``, ``convert_type``.
+    arguments and Cauchy-combine), ``small_p_method`` (``'acat'`` / ``'legacy'``),
+    ``quantile_method`` (``'closed'`` / ``'grid'``), ``use_DEG``, ``convert_type``.
     """
     from ..external.fastccc import run_fastccc_engine
 
@@ -136,6 +139,8 @@ def run(adata, *, groupby, species="human", layer=None, min_cells=10, n_perms=No
         "LR_combination": engine_kwargs.get("LR_combination", "Arithmetic"),
         "min_percentile": float(engine_kwargs.get("min_percentile", 0.1)),
         "cauchy": bool(engine_kwargs.get("cauchy", False)),
+        "small_p_method": engine_kwargs.get("small_p_method", "acat"),
+        "quantile_method": engine_kwargs.get("quantile_method", "closed"),
         "use_DEG": bool(engine_kwargs.get("use_DEG", False)),
         "min_cells": int(min_cells), "pvalue_threshold": float(pvalue_threshold),
         "n_interactions": int(res.interactions.shape[0]),
@@ -187,6 +192,8 @@ def run_fastccc(
     LR_combination: str = "Arithmetic",
     min_percentile: float = 0.1,
     cauchy: bool = False,
+    small_p_method: str = "acat",
+    quantile_method: str = "closed",
     single_unit_summary_list: Sequence[str] = ("Mean", "Median", "Q3", "Quantile_0.9"),
     complex_aggregation_list: Sequence[str] = ("Minimum", "Average"),
     LR_combination_list: Sequence[str] = ("Arithmetic", "Geometric"),
@@ -229,6 +236,17 @@ def run_fastccc(
         Run every combination of the three ``*_list`` arguments and combine
         their p-values with the Cauchy combination test; the score is the
         branch average.
+    small_p_method
+        How the combination treats a module p-value of exactly 1 or 0:
+        ``'acat'`` (FastCCC 1.1.0) counts 1 as the weakest possible evidence and
+        sends values below 1e-15 through the tail approximation, so no module can
+        veto the pair; ``'legacy'`` is the published 1.0.x rule, where a single
+        ``p = 1`` module (e.g. the median of a gene expressed in under half of a
+        group) pins the pair to ``p = 1``.
+    quantile_method
+        Null law of a quantile summary: ``'closed'`` (FastCCC 1.1.0) evaluates the
+        order-statistic cdf exactly, ``'grid'`` keeps the tabulated 1.0.x route,
+        which drifts by a few percent for groups above 50,000 cells.
     use_DEG
         Additionally require ligand and receptor to be individually above their
         null (FastCCC ``use_DEG``).
@@ -250,6 +268,7 @@ def run_fastccc(
     kwargs = dict(cpdb_file_path=cpdb_file_path, single_unit_summary=single_unit_summary,
                   complex_aggregation=complex_aggregation, LR_combination=LR_combination,
                   min_percentile=min_percentile, cauchy=cauchy,
+                  small_p_method=small_p_method, quantile_method=quantile_method,
                   single_unit_summary_list=list(single_unit_summary_list),
                   complex_aggregation_list=list(complex_aggregation_list),
                   LR_combination_list=list(LR_combination_list), use_DEG=use_DEG)

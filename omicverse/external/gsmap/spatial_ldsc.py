@@ -83,6 +83,7 @@ def jackknife_for_processmap(
     ref_ld_baseline_column_sum,
     sumstats,
     baseline_annotation,
+    n_over_nbar,
     w_ld_common_snp,
     nbar,
     n_blocks,
@@ -104,7 +105,9 @@ def jackknife_for_processmap(
     )
     initial_w_scaled = initial_w / np.sum(initial_w)
     baseline_annotation_spot = baseline_annotation * initial_w_scaled
-    spatial_annotation_spot = spot_spatial_annotation.reshape((-1, 1)) * initial_w_scaled
+    spatial_annotation_spot = (
+        spot_spatial_annotation.reshape((-1, 1)) * n_over_nbar * initial_w_scaled
+    )
     chisq = sumstats.chisq.values.reshape((-1, 1))
     y = chisq * initial_w_scaled
     x_focal = np.concatenate((spatial_annotation_spot, baseline_annotation_spot), axis=1)
@@ -305,12 +308,11 @@ def run_spatial_ldsc(config: SpatialLdscConfig) -> Path:
             baseline_annotation = ref_ld_baseline.copy().astype(np.float32, copy=False)
             w_ld_common_snp = w_ld.astype(np.float32, copy=False)
 
-            baseline_annotation = (
-                baseline_annotation * sumstats.N.values.reshape((-1, 1)) / sumstats.N.mean()
-            )
+            nbar = float(sumstats.N.mean())
+            n_over_nbar = sumstats.N.values.reshape((-1, 1)) / nbar
+            baseline_annotation = baseline_annotation * n_over_nbar
             baseline_annotation = append_intercept(baseline_annotation)
 
-            nbar = sumstats.N.mean()
             chunk_size = spatial_annotation.shape[1]
 
             jackknife_func = partial(
@@ -319,6 +321,7 @@ def run_spatial_ldsc(config: SpatialLdscConfig) -> Path:
                 ref_ld_baseline_column_sum=ref_ld_baseline_column_sum,
                 sumstats=sumstats,
                 baseline_annotation=baseline_annotation,
+                n_over_nbar=n_over_nbar,
                 w_ld_common_snp=w_ld_common_snp,
                 nbar=nbar,
                 n_blocks=config.n_blocks,

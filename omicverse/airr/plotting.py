@@ -645,7 +645,7 @@ def group_box_plot(
         ).dropna().values
         for g in order
     ]
-    ax.boxplot(grp, labels=[str(g) for g in order])
+    ax.boxplot(grp, tick_labels=[str(g) for g in order])
     palette = palette or {}
     for i, g in enumerate(order):
         vals = grp[i]

@@ -1,6 +1,10 @@
 from __future__ import division
 from warnings import warn
 import numpy as np
+import scipy as s
+import pandas as pd
+import numpy.ma as ma
+import os
 import h5py
 from ..core.nodes import *
 
@@ -182,7 +186,7 @@ class saveModel:
 
                     ctype = self.samples_metadata[g][col].dtype
 
-                    if ctype == "object":
+                    if ctype in ("object", "str"):
                         try:
                             # Try to encode as ASCII strings
                             group_meta.create_dataset(
@@ -196,7 +200,9 @@ class saveModel:
                             group_meta.create_dataset(
                                 col,
                                 data=np.char.encode(
-                                    self.samples_metadata[g][col].values.astype("U"),
+                                    np.asarray(
+                                        self.samples_metadata[g][col], dtype="U"
+                                    ),
                                     encoding="utf8",
                                 ),
                             )
@@ -240,7 +246,7 @@ class saveModel:
                         ].astype(orig_type)
 
                     ctype = self.features_metadata[m][col].dtype
-                    ctype = "|S" if ctype == "object" else ctype.type
+                    ctype = "|S" if ctype in ("object", "str") else ctype.type
                     view_meta.create_dataset(
                         col, data=np.array(self.features_metadata[m][col], dtype=ctype)
                     )

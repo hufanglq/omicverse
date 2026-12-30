@@ -20,6 +20,8 @@ the transposed AnnData with obs merged from the sample sheet.
 from __future__ import annotations
 
 import re
+import time
+import urllib.error
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
@@ -32,7 +34,17 @@ from anndata import AnnData
 from .._registry import register_function
 
 
-_BASE = "https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public"
+_HOST = "ftp.ebi.ac.uk/pub/databases/metabolights/studies/public"
+# The EBI file server intermittently drops TLS handshakes from some networks
+# ("_ssl.c:993: The handshake operation timed out"). Plain HTTP on the same host
+# serves identical content, so it is used as a transparent fallback.
+_BASES = ("https://" + _HOST, "http://" + _HOST)
+_BASE = _BASES[0]  # backwards-compatible alias
+_USER_AGENT = "omicverse/utils.load_metabolights"
+_RETRIES = 3
+# Set once an HTTPS attempt fails in this process, so later calls skip the
+# handshake that is known to be flaky here and go straight to HTTP.
+_prefer_http = False
 
 
 class _FileLinks(HTMLParser):
@@ -47,11 +59,53 @@ class _FileLinks(HTMLParser):
                     self.files.append(v)
 
 
-def _list_study_files(study_id: str, timeout: float = 20.0) -> list[str]:
+def _fetch_url(url: str, timeout: float, retries: int = _RETRIES) -> bytes:
+    """GET ``url`` with retries; HTTP 4xx errors are raised immediately."""
+    last: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403, 404):
+                raise
+            last = exc
+        except Exception as exc:  # URLError / SSL / socket timeouts / resets
+            last = exc
+        if attempt < retries:
+            time.sleep(0.8 * attempt)
+    raise last if last is not None else RuntimeError(f"failed to fetch {url}")
+
+
+def _fetch(path: str, timeout: float, retries: int = _RETRIES) -> bytes:
+    """Fetch a path under the MetaboLights public root.
+
+    Tries HTTPS first, then retries the same path over plain HTTP: the EBI
+    file server is flaky on TLS handshakes for some clients while HTTP works.
+    """
+    global _prefer_http
+    errors: list[str] = []
+    bases = _BASES[::-1] if _prefer_http else _BASES
+    for base in bases:
+        try:
+            return _fetch_url(f"{base}/{path.lstrip('/')}", timeout, retries)
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 404):
+                # Definitive answer: the other scheme will return the same.
+                raise
+            errors.append(f"{base.split('://')[0]}: {type(exc).__name__}: {exc}")
+            if base.startswith("https://"):
+                _prefer_http = True     # remember the flaky TLS path
+            continue
+    raise urllib.error.URLError(
+        "MetaboLights download failed on every endpoint:\n  " + "\n  ".join(errors)
+    )
+
+
+def _list_study_files(study_id: str, timeout: float = 30.0) -> list[str]:
     """Parse the FTP directory index to list every file in the study."""
-    url = f"{_BASE}/{study_id}/"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        html = resp.read().decode("utf-8", errors="replace")
+    html = _fetch(f"{study_id}/", timeout).decode("utf-8", errors="replace")
     parser = _FileLinks()
     parser.feed(html)
     return parser.files
@@ -89,11 +143,16 @@ def _pick_sample_sheet(files: list[str], study_id: str) -> str:
 
 
 def _download(url: str, path: Path, timeout: float = 60.0) -> None:
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "omicverse/utils.load_metabolights"}
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
+    """Download a study file into ``path``.
+
+    ``url`` may be an absolute http(s) URL or a path relative to the
+    MetaboLights public root. Transient failures are retried and HTTPS
+    automatically falls back to HTTP (see :func:`_fetch`).
+    """
+    if url.lower().startswith("http"):
+        data = _fetch_url(url, timeout)
+    else:
+        data = _fetch(url, timeout)
     path.write_bytes(data)
 
 
@@ -188,7 +247,7 @@ def load_metabolights(
         dest = cache / fname
         if dest.exists() and not refresh:
             continue
-        _download(f"{_BASE}/{study_id}/{fname}", dest)
+        _download(f"{study_id}/{fname}", dest)
 
     sample_path = cache / sample_sheet_name
     maf_path = cache / maf_name

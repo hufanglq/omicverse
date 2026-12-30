@@ -1,4 +1,3 @@
-
 """
 This module is used to define the class containing the entire Bayesian Network,
 and the corresponding attributes/methods to train the model, set algorithmic options, calculate lower bound, etc.
@@ -6,18 +5,22 @@ and the corresponding attributes/methods to train the model, set algorithmic opt
 
 from __future__ import division
 from time import time
+import os
+import scipy as s
 import pandas as pd
 import sys
+import numpy.ma as ma
 import math
 
 # import resource
 import numpy as np
-from .nodes.variational_nodes import Variational_Node
-from .nodes.multiview_nodes import Multiview_Variational_Node
-from . import gpu_utils
+from ..core.nodes.variational_nodes import Variational_Node
+from ..core.nodes.multiview_nodes import Multiview_Variational_Node
+from ..core import gpu_utils
 from .utils import corr, nans, infer_platform
 
 import warnings
+
 warnings.filterwarnings("ignore")
 
 
@@ -767,7 +770,7 @@ class StochasticBayesNet(BayesNet):
             "time": iter_time,
             "number_factors": number_factors,
             "elbo": elbo["total"].values,
-            "elbo_terms": elbo.drop("total", 1),
+            "elbo_terms": elbo.drop("total", axis=1),
         }
         if "Sigma" in self.nodes.keys():
             tmp = self.nodes["Sigma"].getParameters()  # save only last iteration

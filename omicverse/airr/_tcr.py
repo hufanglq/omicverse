@@ -1853,7 +1853,7 @@ def tcrdist_embedding(
         from sklearn.manifold import MDS
 
         mds = MDS(
-            n_components=n_components, dissimilarity="precomputed",
+            n_components=n_components, metric="precomputed",
             random_state=random_state, n_init=1, normalized_stress=False,
         )
         return mds.fit_transform(D_sym)

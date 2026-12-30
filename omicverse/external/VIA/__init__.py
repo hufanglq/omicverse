@@ -1,3 +1,6 @@
+
+# --- vendored copy metadata (added by omicverse vendor-sync) -------------
+__vendored_from__ = "github:ShobiStassen/VIA@master"
 from . import core
 from . import utils_via
 from . import windmap

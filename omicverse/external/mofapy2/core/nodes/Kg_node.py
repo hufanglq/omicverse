@@ -1,10 +1,10 @@
 from __future__ import division
 import scipy as s
 import numpy as np
-from .. import gpu_utils
-from ..gp_utils import covar_to_corr
-from .variational_nodes import *
-from ..gp_utils import *
+from ...core import gpu_utils
+from ...core.gp_utils import covar_to_corr
+from ...core.nodes.variational_nodes import *
+from ...core.gp_utils import *
 
 
 # TODO: for large number of groups avoid constructing Kmat if spectral decomp and only save x at the end (getParameters in SigmaNode)
@@ -99,4 +99,3 @@ class Kg_Node(Node):
 
     def get_Kmat(self):
         return self.Kmat
-

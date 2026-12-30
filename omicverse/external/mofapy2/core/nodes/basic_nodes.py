@@ -7,8 +7,11 @@ All nodes have two main attributes:
 
 """
 
+import scipy as s
 import numpy as np
+
 from ... import config
+
 
 class Node(object):
     """General class for a node in a Bayesian network

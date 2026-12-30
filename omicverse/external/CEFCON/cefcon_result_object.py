@@ -7,28 +7,14 @@ import scanpy as sc
 from sklearn.linear_model import LinearRegression as lr
 
 from matplotlib import pyplot as plt
-#from matplotlib_venn import venn3
+from matplotlib_venn import venn3
 import matplotlib.ticker as ticker
 from matplotlib.pyplot import rc_context
 import seaborn as sns
-# import aucell and ctxcore
-from ._aucell import aucell
-from ..ctxcore.genesig import GeneSignature
 
 from .driver_regulators import driver_regulators
 
-venn_install = False
 
-def matplotlib_venn():
-    global venn_install
-    try:
-        import matplotlib_venn as venn3
-        venn_install=True
-    except ImportError:
-        raise ImportError(
-            'Please install the matplotlib_venn: `pip install matplotlib_venn`.'
-        )
-    
 class CefconResults:
 
     def __init__(self,
@@ -94,9 +80,20 @@ class CefconResults:
         influence_score = influence_score.sort_values(by='influence_score', ascending=False)
         self.influence_score = influence_score
 
-    def driver_regulators(self, topK: int = 100, return_value: bool = False, output_file: Optional[str] = None, solver = 'GUROBI'):
+    def driver_regulators(self,
+                          topK: int = 100,
+                          solver: str = 'GUROBI',
+                          return_value: bool = False,
+                          output_file: Optional[str] = None):
         """
-        Obtain driver regulators from the constructed cell-lineage-specific GRN
+        Obtain driver regulators from the constructed cell-lineage-specific GRN.
+
+        Parameters:
+            topK (int): The maximum number of top-ranked driver regulators to consider. Default is 100.
+            solver (str): The optimization solver to use for finding the driver regulators. Default is 'GUROBI'.
+                The current available solvers are 'GUROBI', 'SCIP', and 'GLPK_MI'.
+            return_value (bool): If True, the function will return the driver regulator DataFrame. Default is False.
+            output_file (str): If provided, the driver regulator DataFrame will be saved to this file path.
         """
         if self.influence_score is None:
             self.gene_influence_score()
@@ -113,17 +110,24 @@ class CefconResults:
         if return_value:
             return self.driver_regulator
 
-    def RGM_activity(self, num_workers: int = 8, return_value: bool = False):
+    def RGM_activity(self, num_workers: int = 8, return_value: bool = False, output_file: Optional[str] = None):
         """
         Select RGMs of driver regulators and calculate their activities in each cell.
         Activity score is calculated based on AUCell, which is from the `pyscenic` package.
+
+        Parameters:
+            num_workers (int): The number of worker processes to use for AUCell calculation. Default is 8.
+            return_value (bool): If True, the function will return the calculated AUCell matrices. Default is False.
+            output_file (str): If provided, the calculated AUCell matrices will be saved to this file path.
         """
         print('[3] - Identifying regulon-like gene modules...')
 
         if self.driver_regulator is None:
             raise ValueError(
-                f'Did not find the result of driver regulators. Run `cefcon.NetModel.driver_regulators` first.'
+                f'No result found for driver regulators. Please run `cefcon.NetModel.driver_regulators` first.'
             )
+        from pyscenic.aucell import aucell
+        from ctxcore.genesig import GeneSignature
 
         network = self.network
         DEgenes = self.DEgenes
@@ -171,6 +175,14 @@ class CefconResults:
         self.RGMs_AUCell_dict = RGMs_AUCell_dict
         print('Done!')
 
+        if isinstance(output_file, str):
+            pd_RGMs = pd.DataFrame(index=['genes'], columns=auc_mtx.columns)
+            for r in RGMs:
+                pd_RGMs.at['genes', r.name] = list(r.gene2weight.keys())
+            result = pd.concat([pd_RGMs, auc_mtx], axis=0)
+            result.columns.name = 'RGM'
+            result.index.name = 'Cell'
+            result.to_csv(output_file)
         if return_value:
             return RGMs_AUCell_dict
 
@@ -209,7 +221,7 @@ class CefconResults:
         data_for_plot = data_for_plot[0:topK]
 
         plt.figure(figsize=(1.5, topK * 0.15))
-        #sns.set_theme(style='ticks', font_scale=0.5)
+        sns.set_theme(style='ticks', font_scale=0.5)
 
         ax = sns.barplot(x='influence_score', y=data_for_plot.index, data=data_for_plot, orient='h',
                          palette=sns.color_palette(f"ch:start=.5,rot=-.5,reverse=1,dark=0.4", n_colors=topK))
@@ -255,7 +267,18 @@ class CefconResults:
                        )
         annotate.circos_labels(sub_net, sort_by='influence_score', layout='rotate')
 
-    def plot_driver_genes_Venn(self,figsize=(4,4)):
+        # Get the figure and axes from the circos plot
+        fig = plt.gcf()
+        ax = plt.gca()
+
+        # Make background transparent
+        fig.patch.set_facecolor('none')
+        ax.set_facecolor('none')
+
+        ax.set_axis_off()
+        plt.tight_layout()
+
+    def plot_driver_genes_Venn(self):
         """
         Plot Venn diagram of MDS, MFVS and top-ranked regulators.
         """
@@ -271,14 +294,8 @@ class CefconResults:
         top_ranked_genes = set(drivers_df.loc[drivers_df['is_driver_regulator']].index).union(
             (set(drivers_df.index) - MFVS_driver_set.union(MDS_driver_set)))
 
-        f = plt.figure(figsize=figsize)
-        #sns.set_theme(font_scale=f.get_dpi() / 100)
-
-        matplotlib_venn()
-        global venn_install
-        if venn_install==True:
-            global_imports_members('matplotlib_venn', members=['venn3'], asfunction=True)
-            
+        f = plt.figure(figsize=(3, 3))
+        sns.set_theme(font_scale=f.get_dpi() / 100)
         out = venn3(subsets=[MDS_driver_set, MFVS_driver_set, top_ranked_genes],
                     set_labels=('MDS driver genes({})'.format(len(MDS_driver_set)),
                                 'MFVS driver genes({})'.format(len(MFVS_driver_set)),
@@ -295,11 +312,23 @@ class CefconResults:
         # plt.savefig('drivers_Venn_plot.svg', dpi=600, format='svg', bbox_inches='tight')
         plt.show()
 
-    def plot_RGM_activity_heatmap(self, cell_label: Optional[pd.DataFrame] = None,
-                                   type: str = 'out',col_cluster = True, bbox_to_anchor=(1.35, 0.90)):
+    def plot_RGM_activity_heatmap(self,
+                                  cell_label: Optional[pd.DataFrame] = None,
+                                  type: str = 'out',
+                                  col_cluster: bool = True,
+                                  bbox_to_anchor: tuple =(1.10, 0.90),
+                                  z_score: Optional[int] = 0):
         """
         Plot clustermap of RGM activity matrix.
-        If `cell_label` is provided, cells are ordered by cell clusters, else cells are ordered by hierarchical clustering.
+
+        Parameters:
+            cell_label (pd.DataFrame, optional): A DataFrame containing cell labels.
+                If provided, cells are ordered by cell clusters, else cells are ordered by hierarchical clustering.
+                Defaults to None.
+            type (str, optional): Type of RGM activity to plot.
+                It can be 'out', 'in', or 'all'. Defaults to 'out'.
+            z_score (int, optional): Either 0 (rows) or 1 (columns).
+                Whether or not to calculate z-scores for the rows or the columns.  Defaults to 0.
         """
         if self.RGMs_AUCell_dict is None:
             raise ValueError(
@@ -320,16 +349,14 @@ class CefconResults:
             network_pal = sns.husl_palette(len(network_lable.unique()), h=.5)
             network_lut = dict(zip(map(str, network_lable.unique()), network_pal))
             network_colors = pd.Series(list(network_lable), index=auc_mtx.index).map(network_lut)
-            col_cluster = col_cluster
         else:
             network_colors = None
-            col_cluster = col_cluster
 
         # plot clustermap (n_cell * n_gene)
         f = plt.figure()
-        #sns.set_theme(font_scale=f.get_dpi()/150)
+        sns.set_theme(font_scale=f.get_dpi()/150)
         g = sns.clustermap(auc_mtx.T, method='ward', square=False, linecolor='black',
-                           z_score=0, vmin=-2.5, vmax=2.5,
+                           z_score=z_score, vmin=-2.5, vmax=2.5,
                            col_cluster=col_cluster, col_colors=network_colors, cmap="RdBu_r",
                            figsize=(4.5, 0.15 * auc_mtx.shape[1]),
                            xticklabels=False, yticklabels=True, dendrogram_ratio=0.12,
@@ -398,24 +425,3 @@ class CefconResults:
 
         plt.tight_layout()
         plt.show()
-
-
-def global_imports(modulename,shortname = None, asfunction = False):
-    if shortname is None: 
-        shortname = modulename
-    if asfunction is False:
-        globals()[shortname] = __import__(modulename)
-    else:        
-        globals()[shortname] = __import__(modulename)
-
-def global_imports_members(modulename, members=None, asfunction=False):
-    if members is None:
-        members = [modulename]  # Default to importing the entire module
-
-    imported_module = __import__(modulename, fromlist=members)
-
-    if asfunction:
-        for member in members:
-            globals()[member] = getattr(imported_module, member)
-    else:
-        globals()[modulename] = imported_module

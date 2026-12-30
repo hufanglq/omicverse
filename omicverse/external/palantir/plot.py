@@ -2,7 +2,7 @@ from typing import Union, Optional, List, Tuple, Dict, Literal, Sequence, Callab
 import collections.abc as cabc
 import warnings
 from copy import copy
-
+from cycler import Cycler
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
@@ -27,6 +27,7 @@ from .plot_utils import (
     _plot_arrows,
     no_mellon_log_messages,
 )
+from .validation import normalize_cell_identifiers
 
 # Define type aliases and helper functions to ensure compatibility with all scanpy versions
 _FontWeight = Literal["light", "normal", "medium", "semibold", "bold", "heavy", "black"]
@@ -184,7 +185,12 @@ def _color_vector(ad, color_key, values=None, palette=None, na_color="lightgray"
 
         # Convert categories to colors
         if legend_palette:
-            color_vector = values.map(legend_palette).fillna(na_color)
+            mapped_colors = values.map(legend_palette)
+            if hasattr(mapped_colors, 'cat') and hasattr(mapped_colors.cat, 'add_categories'):
+                # For categorical data, add na_color to categories before fillna
+                if na_color not in mapped_colors.cat.categories:
+                    mapped_colors = mapped_colors.cat.add_categories([na_color])
+            color_vector = mapped_colors.fillna(na_color)
         else:
             # Default to grayscale
             color_vector = values.map(lambda x: na_color if pd.isna(x) else "gray")
@@ -342,47 +348,46 @@ def highlight_cells_on_umap(
     embedding_basis: str = "X_umap",
     figsize: Tuple[float, float] = (6, 6),
 ) -> Tuple[plt.Figure, plt.Axes]:
-    """
-     Highlights and annotates specific cells on a UMAP plot.
+    """Highlight and annotate specific cells on a UMAP plot.
 
-     Parameters
-     ----------
-     data : Union[AnnData, pd.DataFrame]
-         Either a Scanpy AnnData object or a DataFrame of UMAP coordinates.
-     cells : Union[List[str], Dict[str, str], pd.Series, pd.Index, np.ndarray, str]
-         Cells to highlight on the UMAP. Can be provided as:
-             - a list, dict, or pd.Series: used as cell names (values in dict/Series used as annotations).
-             - a pd.Index: cell identifiers matching those in the data's index will be highlighted.
-             - a boolean array-like: used as a mask to select cells from the data's index.
-             - a string: used to retrieve a boolean mask from the AnnData's .obs attribute.
+    Parameters
+    ----------
+    data : Union[AnnData, pd.DataFrame]
+        Either a Scanpy AnnData object or a DataFrame of UMAP coordinates.
+    cells : Union[List[str], Dict[str, str], pd.Series, pd.Index, np.ndarray, str]
+        Cells to highlight on the UMAP. Can be provided as:
+            - a list, dict, or pd.Series: used as cell names (values in dict/Series used as annotations).
+            - a pd.Index: cell identifiers matching those in the data's index will be highlighted.
+            - a boolean array-like: used as a mask to select cells from the data's index.
+            - a string: used to retrieve a boolean mask from the AnnData's .obs attribute.
     annotation_offset : float, optional
-         Offset for the annotations in proportion to the data range. Default is 0.03.
-     s : float, optional
-         Size of the points in the scatter plot. Default is 1.
-     s_highlighted : float, optional
-         Size of the points in the highlighted cells. Default is 10.
-     fig : Optional[plt.Figure], optional
-         Matplotlib Figure object. If None, a new figure is created. Default is None.
-     ax : Optional[plt.Axes], optional
-         Matplotlib Axes object. If None, a new Axes object is created. Default is None.
-     embedding_basis : str, optional
-         The key to retrieve UMAP results from the AnnData object. Default is 'X_umap'.
-     figsize : Tuple[float, float], optional
-         Size of the figure (width, height) in inches. Default is (6, 6).
+        Offset for the annotations in proportion to the data range. Default is 0.03.
+    s : float, optional
+        Size of the points in the scatter plot. Default is 1.
+    s_highlighted : float, optional
+        Size of the points in the highlighted cells. Default is 10.
+    fig : Optional[plt.Figure], optional
+        Matplotlib Figure object. If None, a new figure is created. Default is None.
+    ax : Optional[plt.Axes], optional
+        Matplotlib Axes object. If None, a new Axes object is created. Default is None.
+    embedding_basis : str, optional
+        The key to retrieve UMAP results from the AnnData object. Default is 'X_umap'.
+    figsize : Tuple[float, float], optional
+        Size of the figure (width, height) in inches. Default is (6, 6).
 
-     Returns
-     -------
-     fig : plt.Figure
-         A matplotlib Figure object containing the UMAP plot.
-     ax : plt.Axes
-         The corresponding Axes object.
+    Returns
+    -------
+    fig : plt.Figure
+        A matplotlib Figure object containing the UMAP plot.
+    ax : plt.Axes
+        The corresponding Axes object.
 
-     Raises
-     ------
-     KeyError
-         If 'embedding_basis' is not found in 'data.obsm'.
-     TypeError
-         If 'cells' is neither list, dict nor pd.Series.
+    Raises
+    ------
+    KeyError
+        If 'embedding_basis' is not found in 'data.obsm'.
+    TypeError
+        If 'cells' is neither list, dict nor pd.Series.
     """
     if isinstance(data, AnnData):
         if embedding_basis not in data.obsm:
@@ -393,31 +398,38 @@ def highlight_cells_on_umap(
     else:
         raise TypeError("'data' should be either AnnData or pd.DataFrame.")
 
-    if not isinstance(cells, (pd.Series, np.ndarray, pd.Index, list)):
-        if isinstance(cells, str):
-            if cells not in data.obs.columns:
-                raise KeyError(f"'{cells}' not found in .obs.")
-            mask = data.obs[cells].astype(bool).values
-            cells = {cell: "" for cell in data.obs[mask].index}
-        elif not isinstance(cells, dict):
-            raise TypeError(
-                "'cells' should be either list, dict, pd.Series, pd.Index, string "
-                "(as column in .obs), or a boolean array-like."
-            )
-    elif isinstance(data, AnnData) and len(cells) == data.n_obs:
+    # Handle special case: string column name from obs
+    if isinstance(cells, str):
+        if cells not in data.obs.columns:
+            raise KeyError(f"'{cells}' not found in .obs.")
+        mask = data.obs[cells].astype(bool).values
+        cells = {cell: "" for cell in data.obs[mask].index}
+    # Handle special case: boolean array
+    elif isinstance(data, AnnData) and isinstance(cells, (np.ndarray, pd.Series)) and len(cells) == data.n_obs:
         try:
-            cells = data.obs_names[cells]
-        except IndexError:
-            raise ValueError(
-                "Using 'cells' as boolean index since len(cells) == ad.n_obs but failed."
+            # Check if it's a boolean array
+            if cells.dtype == bool or np.all((cells == 0) | (cells == 1)):
+                cells = {cell: "" for cell in data.obs_names[cells.astype(bool)]}
+            else:
+                # Not a boolean array, treat as cell identifiers
+                cells, n_requested, n_found = normalize_cell_identifiers(
+                    cells, umap.index, context="highlight_cells_on_umap"
+                )
+        except (IndexError, TypeError):
+            # Fall back to treating as cell identifiers
+            cells, n_requested, n_found = normalize_cell_identifiers(
+                cells, umap.index, context="highlight_cells_on_umap"
             )
-        cells = {cell: "" for cell in cells}
-    elif isinstance(cells, (list, np.ndarray, pd.Index)):
-        cells = {cell: "" for cell in cells}
-    elif isinstance(cells, pd.Series):
-        cells = dict(cells)
-    elif isinstance(cells, pd.Index):
-        cells = {cell: "" for cell in cells}
+    # Handle dict - may still need normalization if keys don't match
+    elif isinstance(cells, dict):
+        cells, n_requested, n_found = normalize_cell_identifiers(
+            cells, umap.index, context="highlight_cells_on_umap"
+        )
+    # Handle all other cases: list, pd.Series, pd.Index, np.ndarray
+    elif isinstance(cells, (list, pd.Series, pd.Index, np.ndarray)):
+        cells, n_requested, n_found = normalize_cell_identifiers(
+            cells, umap.index, context="highlight_cells_on_umap"
+        )
     else:
         raise TypeError(
             "'cells' should be either list, dict, pd.Series, pd.Index, string "
@@ -684,8 +696,6 @@ def plot_palantir_results(
     pseudo_time_key: str = "palantir_pseudotime",
     entropy_key: str = "palantir_entropy",
     fate_prob_key: str = "palantir_fate_probabilities",
-    n_cols: int = 4,
-    figsize: Optional[Tuple[float, float]] = None,
     **kwargs,
 ):
     """
@@ -705,11 +715,6 @@ def plot_palantir_results(
         Key to access the entropy from obs of the AnnData object. Default is 'palantir_entropy'.
     fate_prob_key : str, optional
         Key to access the fate probabilities from obsm of the AnnData object. Default is 'palantir_fate_probabilities'.
-    n_cols : int, optional
-        Number of columns used for branch probability panels. Default is 4.
-    figsize : tuple[float, float], optional
-        Figure size in inches. When omitted, a balanced size is inferred from
-        the number of panels.
     **kwargs
         Additional keyword arguments passed to `ax.scatter`.
 
@@ -730,6 +735,7 @@ def plot_palantir_results(
             ):
                 raise KeyError("Required Palantir results not found in .obs or .obsm.")
             obsm_pobs, _ = _validate_obsm_key(data, fate_prob_key)
+            obsm_pobs = data.obsm[fate_prob_key]
             pr_res = PResults(
                 data.obs[pseudo_time_key],
                 data.obs[entropy_key],
@@ -740,25 +746,23 @@ def plot_palantir_results(
         embedding_data = data
 
     n_branches = pr_res.branch_probs.shape[1]
-    n_cols = max(2, int(n_cols))
+    n_cols = 6
     n_rows = int(np.ceil(n_branches / n_cols))
-    if figsize is None:
-        figsize = [3 * n_cols, 3 * (n_rows + 1)]
-    plt.figure(figsize=figsize)
+    plt.figure(figsize=[2 * n_cols, 2 * (n_rows + 2)])
     gs = plt.GridSpec(
-        n_rows + 1,
-        n_cols,
-        height_ratios=np.append([1], np.repeat(1, n_rows)),
+        n_rows + 2, n_cols, height_ratios=np.append([0.75, 0.75], np.repeat(1, n_rows))
     )
 
     def scatter_with_colorbar(ax, x, y, c, **kwargs):
+        for k in ("n_cols", "n_rows", "sharex", "sharey", "figsize", "dpi"):
+            kwargs.pop(k, None)
         sc = ax.scatter(x, y, c=c, **kwargs)
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("right", size="5%", pad=0.05)
         plt.colorbar(sc, cax=cax, orientation="vertical")
 
     # Pseudotime
-    ax = plt.subplot(gs[0, : n_cols // 2])
+    ax = plt.subplot(gs[0:2, 1:3])
     scatter_with_colorbar(
         ax,
         embedding_data.iloc[:, 0],
@@ -770,7 +774,7 @@ def plot_palantir_results(
     ax.set_title("Pseudotime")
 
     # Entropy
-    ax = plt.subplot(gs[0, n_cols // 2 :])
+    ax = plt.subplot(gs[0:2, 3:5])
     scatter_with_colorbar(
         ax,
         embedding_data.iloc[:, 0],
@@ -783,7 +787,7 @@ def plot_palantir_results(
 
     # Branch probabilities
     for i, branch in enumerate(pr_res.branch_probs.columns):
-        ax = plt.subplot(gs[i // n_cols + 1, i % n_cols])
+        ax = plt.subplot(gs[i // n_cols + 2, i % n_cols])
         scatter_with_colorbar(
             ax,
             embedding_data.iloc[:, 0],
@@ -874,8 +878,6 @@ def plot_branch_selection(
     fates: Optional[Union[List[str], str]] = None,
     embedding_basis: str = "X_umap",
     figsize: Tuple[float, float] = (15, 5),
-    selected_color: str = config.SELECTED_COLOR,
-    deselected_color: str = config.DESELECTED_COLOR,
     **kwargs,
 ):
     """
@@ -900,10 +902,6 @@ def plot_branch_selection(
     figsize : Tuple[float, float], optional
         Width and height of each subplot in inches. The total height of the figure is determined by
         multiplying the height by the number of fates. Default is (15, 5).
-    selected_color : str, optional
-        Color used for selected branch cells.
-    deselected_color : str, optional
-        Color used for non-selected cells.
     **kwargs
         Additional arguments passed to `matplotlib.pyplot.scatter`.
 
@@ -959,19 +957,21 @@ def plot_branch_selection(
             ax1 = axes[i, 0]
             ax2 = axes[i, 1]
         mask = fate_mask[fate].astype(bool)
-
+        
+        for k in ("selected_color","deselected_color"):
+            kwargs.pop(k, None)
         # plot cells along pseudotime
         ax1.scatter(
             pt[~mask],
             fate_probs.loc[~mask, fate],
-            c=deselected_color,
+            c=config.DESELECTED_COLOR,
             label="Other Cells",
             **kwargs,
         )
         ax1.scatter(
             pt[mask],
             fate_probs.loc[mask, fate],
-            c=selected_color,
+            c=config.SELECTED_COLOR,
             label="Selected Cells",
             **kwargs,
         )
@@ -984,20 +984,18 @@ def plot_branch_selection(
         ax2.scatter(
             umap[~mask, 0],
             umap[~mask, 1],
-            c=deselected_color,
+            c=config.DESELECTED_COLOR,
             label="Other Cells",
             **kwargs,
         )
         ax2.scatter(
             umap[mask, 0],
             umap[mask, 1],
-            c=selected_color,
+            c=config.SELECTED_COLOR,
             label="Selected Cells",
             **kwargs,
         )
         ax2.set_title(f"Branch: {fate}")
-        ax2.set_box_aspect(1)
-        ax2.set_aspect("equal", adjustable="box")
         ax2.axis("off")
 
     plt.tight_layout()
@@ -1272,7 +1270,7 @@ def plot_stats(
     legend_anchor: Tuple[float, float] = (1.1, 0.5),
     color_bar_bounds: list = [1.1, 0.3, 0.02, 0.4],
     cmap: Union[Colormap, str, None] = None,
-    palette: Union[str, Sequence[str], None] = None,
+    palette: Union[str, Sequence[str], Cycler, None] = None,
     vmax: Union[VBound, Sequence[VBound], None] = None,
     vmin: Union[VBound, Sequence[VBound], None] = None,
     vcenter: Union[VBound, Sequence[VBound], None] = None,
@@ -1507,7 +1505,7 @@ def plot_branch(
     legend_anchor: Tuple[float, float] = (1.1, 0.5),
     color_bar_bounds: list = [1.1, 0.3, 0.02, 0.4],
     cmap: Union[Colormap, str, None] = None,
-    palette: Union[str, Sequence[str], None] = None,
+    palette: Union[str, Sequence[str], Cycler, None] = None,
     vmax: Union[VBound, Sequence[VBound], None] = None,
     vmin: Union[VBound, Sequence[VBound], None] = None,
     vcenter: Union[VBound, Sequence[VBound], None] = None,
@@ -1655,7 +1653,7 @@ def plot_trend(
     legend_anchor: Tuple[float, float] = (1.1, 0.5),
     color_bar_bounds: list = [1.1, 0.3, 0.02, 0.4],
     cmap: Union[Colormap, str, None] = None,
-    palette: Union[str, Sequence[str], None] = None,
+    palette: Union[str, Sequence[str], Cycler, None] = None,
     vmax: Union[VBound, Sequence[VBound], None] = None,
     vmin: Union[VBound, Sequence[VBound], None] = None,
     vcenter: Union[VBound, Sequence[VBound], None] = None,
@@ -2442,7 +2440,7 @@ def plot_trajectories(
                 ax.scatter(
                     umap[branch_mask, 0],
                     umap[branch_mask, 1],
-                    c=colors_mapping[branch],
+                    color=colors_mapping[branch],
                     label=f"Branch {branch}",
                     **scatter_kwargs,
                 )

@@ -57,7 +57,8 @@ and each is gated by an actionable ``ImportError``: py3Dmol / biotite /
 chembl-webresource-client (``omicverse[mol]``), rdkit / vina / meeko
 (``omicverse[mol-dock]``), fpocket-rs for pockets, and openmm / mdtraj
 (``omicverse[md]``) for dynamics. PDBFixer is vendored in
-``omicverse.external.pdbfixer`` because upstream does not publish it on PyPI.
+``omicverse.external.pdbfixer`` (upstream now also ships it on PyPI) to keep
+``import omicverse.mol`` OpenMM-free and to pin the tested version.
 Follows the lazy-loading pattern of the rest of omicverse.
 """
 from __future__ import annotations

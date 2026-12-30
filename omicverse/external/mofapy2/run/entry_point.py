@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import scipy as s
 import sys
 import os
 from time import sleep, time, strftime
@@ -13,7 +14,10 @@ from ..build_model.build_model import *
 from ..build_model.save_model import *
 from ..build_model.utils import guess_likelihoods
 from ..build_model.train_model import train_model
+from ..core import gp_utils
+
 from .. import config
+
 
 def keyboardinterrupt_saver(func):
     @wraps(func)
@@ -59,7 +63,7 @@ class entry_point(object):
     def print_banner(self):
         """Method to print the mofapy2 banner"""
 
-        banner = """
+        banner = r"""
         #########################################################
         ###           __  __  ____  ______                    ### 
         ###          |  \/  |/ __ \|  ____/\    _             ### 
@@ -69,10 +73,9 @@ class entry_point(object):
         ###          |_|  |_|\____/|_|/_/    \_\              ###
         ###                                                   ### 
         ######################################################### 
-       \n 
         """
 
-        print(banner)
+        print(banner, "\n\n")
         sys.stdout.flush()
 
     def set_covariates(self, sample_cov, covariates_names=None):
@@ -455,6 +458,10 @@ class entry_point(object):
         data_matrix = data_matrix.loc[np.concatenate(self.data_opts["samples_names"])]
         data_matrix = data_matrix[[y for x in features_names_tmp for y in x]]
 
+        # Convert from pandas dataframe to numpy array
+        dtype = np.float32 if config.use_float32 else np.float64
+        data_matrix_np = data_matrix.to_numpy(dtype=dtype, copy=True)
+
         # Split into a list of views, each view being a matrix
         tmp_features = (
             data[["feature", "view"]]
@@ -463,7 +470,7 @@ class entry_point(object):
             .nunique()
         )
         nfeatures = tmp_features.loc[self.data_opts["views_names"]]
-        data_matrix = np.split(data_matrix, np.cumsum(nfeatures)[:-1], axis=1)
+        data_matrices = np.split(data_matrix_np, np.cumsum(nfeatures)[:-1], axis=1)
 
         # Define sample groups
         self.data_opts["samples_groups"] = (
@@ -513,23 +520,18 @@ class entry_point(object):
                     print("No data found for group='%s' and view='%s'..." % (g, m))
         print("\n")
 
-        # Convert from pandas dataframe to numpy array
-        for m in range(M):
-            if isinstance(data_matrix[m], pd.DataFrame):
-                data_matrix[m] = data_matrix[m].values
-
         # Store intercepts
         self.intercepts = [None for m in range(M)]
         tmp = [len(x) for x in self.data_opts["samples_names"]]
         for m in range(M):
             self.intercepts[m] = [
                 np.nanmean(x, axis=0)
-                for x in np.split(data_matrix[m], np.cumsum(tmp)[:-1], axis=0)
+                for x in np.split(data_matrices[m], np.cumsum(tmp)[:-1], axis=0)
             ]
 
         # Define likelihoods
         if likelihoods is None:
-            likelihoods = guess_likelihoods(data_matrix)
+            likelihoods = guess_likelihoods(data_matrices)
         elif isinstance(likelihoods, str):
             likelihoods = [likelihoods]
         assert (
@@ -542,7 +544,7 @@ class entry_point(object):
 
         # Process the data (i.e center, scale, etc.)
         self.data = process_data(
-            data_matrix, likelihoods, self.data_opts, self.data_opts["samples_groups"]
+            data_matrices, likelihoods, self.data_opts, self.data_opts["samples_groups"]
         )
 
     def set_data_from_anndata(
@@ -681,8 +683,8 @@ class entry_point(object):
                 .tolist()
             )
             # List of names of groups for samples ordered as they are in the original data, i.e. [group2, group1, group1, ...]
-            self.data_opts["samples_groups"] = adata.obs[groups_label].values.astype(
-                str
+            self.data_opts["samples_groups"] = np.asarray(
+                adata.obs[groups_label], dtype=str
             )
             if save_metadata:
                 # List of metadata tables for each group of samples
@@ -803,7 +805,9 @@ class entry_point(object):
                 loom_metadata.groupby(groups_label)[cell_id].apply(list).tolist()
             )
             # List of names of groups for samples ordered as they are in the oridinal data, i.e. [group2, group1, group1, ...]
-            self.data_opts["samples_groups"] = loom_metadata[groups_label].values
+            self.data_opts["samples_groups"] = np.asarray(
+                loom_metadata[groups_label], dtype=str
+            )
 
         # If everything successful, print verbose message
         for m in range(M):
@@ -856,7 +860,7 @@ class entry_point(object):
         self,
         iter=1000,
         startELBO=1,
-        freqELBO=1,
+        freqELBO=5,
         startSparsity=50,
         tolerance=None,
         convergence_mode="fast",
@@ -1780,6 +1784,7 @@ def mofa(
     spikeslab_weights: bool = True,
     spikeslab_factors: bool = False,
     n_iterations: int = 1000,
+    freqELBO: int = 5,
     convergence_mode: str = "fast",
     gpu_mode: bool = False,
     gpu_device: Optional[bool] = None,
@@ -1858,6 +1863,7 @@ def mofa(
     )
     ent.set_train_options(
         iter=n_iterations,
+        freqELBO=freqELBO,
         convergence_mode=convergence_mode,
         gpu_mode=gpu_mode,
         gpu_device=gpu_device,
@@ -1924,4 +1930,3 @@ def mofa(
         print(
             "Can not add embeddings and loadings to AnnData object since h5py is not innp.alled."
         )
-

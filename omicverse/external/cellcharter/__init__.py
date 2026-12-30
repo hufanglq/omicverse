@@ -1,14 +1,10 @@
-"""Minimal CellCharter backend used by omicverse spatial clustering."""
+from importlib.metadata import version
 
-from ._aggr import aggregate_neighbors
+from . import datasets, gr, tl  # vendored: skip pl (needs sknw)
+
+from .tl import Cluster  # vendored: upstream moved to tl._gmm
+from .gr import aggregate_neighbors, remove_long_links  # vendored
 from ._autok import ClusterAutoK, plot_autok_stability
-from ._gmm import Cluster
-from ._graph import remove_long_links
+__all__ = ["gr", "tl", "datasets", "Cluster", "aggregate_neighbors", "remove_long_links"]
 
-__all__ = [
-    "aggregate_neighbors",
-    "Cluster",
-    "ClusterAutoK",
-    "plot_autok_stability",
-    "remove_long_links",
-]
+__version__ = "0.3.10"  # vendored

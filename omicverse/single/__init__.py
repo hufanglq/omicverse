@@ -255,6 +255,15 @@ bind_optional_symbols(
     dependencies=("torch",),
 )
 
+bind_optional_symbols(
+    globals(),
+    "._cytotrace2",
+    ["cytotrace2"],
+    package=__name__,
+    feature="omicverse.single.cytotrace2",
+    dependencies=("torch",),
+)
+
 
 def __getattr__(name):
     if name == "popv":
@@ -341,6 +350,7 @@ __all__ = [
     'hematopoiesis',
     'scRNA_hematopoiesis',
     'TrajInfer',
+    'cytotrace2',
     'PseudotimeFate',
     'PseudotimeFateResult',
     'fle',

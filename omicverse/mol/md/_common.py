@@ -43,8 +43,10 @@ def check_md() -> None:
     """Gate for the core MD stack.
 
     Only OpenMM is checked: PDBFixer is vendored inside omicverse
-    (:mod:`omicverse.external.pdbfixer`) because upstream does not publish it
-    on PyPI, and it needs nothing beyond OpenMM + NumPy.
+    (:mod:`omicverse.external.pdbfixer`).  It now has a PyPI release
+    (``pdbfixer``), but vendoring still keeps the OpenMM dependency out of
+    ``import omicverse.mol`` and pins the exact code we tested against; the
+    copy needs nothing beyond OpenMM + NumPy.
 
     OpenMM < 8.2 was compiled against the NumPy 1.x C API and dies on
     ``import openmm.app`` under NumPy 2 with a message that names neither

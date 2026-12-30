@@ -82,6 +82,7 @@ _TORCH_HEAVY_MODULES = {
     'gaston',
     'nocd',
     'popv',
+    'cytotrace2',
 }
 
 __all__ = [
@@ -121,11 +122,12 @@ __all__ = [
     'popv',
     'SpatialDE',
     'NaiveDE',
-    'somde'
-    ,
+    'somde',
     'cellcharter',
     'monocle2_py',
     'gsmap',
+    'mira',
+    'cytotrace2',
 ]
 
 

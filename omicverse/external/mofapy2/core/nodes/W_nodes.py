@@ -1,8 +1,13 @@
 from __future__ import division
+import numpy.ma as ma
 import numpy as np
+import scipy as s
+import math
 
-from ..utils import *
-from .. import gpu_utils
+from ...core.utils import *
+from ...core import gpu_utils
+
+from time import time
 
 # Import manually defined functions
 from .variational_nodes import BernoulliGaussian_Unobserved_Variational_Node

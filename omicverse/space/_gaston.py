@@ -727,14 +727,12 @@ class GASTON(object):
                 # This shouldn't happen with our validation above, but keep as safety check
                 continue
                 
-            outputs = np.zeros(self.gaston_isodepth_restrict.shape[0])
-            for i in range(self.gaston_isodepth_restrict.shape[0]):
-                dom = int(self.gaston_labels_restrict[i])
-                slope = slope_mat[gene_index, dom]
-                intercept = intercept_mat[gene_index, dom]
-                outputs[i] = np.log(offset) + intercept + slope * self.gaston_isodepth_restrict[i]
+            gi = int(gene_index[0])
+            dom = self.gaston_labels_restrict.astype(int)
+            all_gene_outputs.append(
+                np.log(offset) + intercept_mat[gi, dom] + slope_mat[gi, dom] * self.gaston_isodepth_restrict
+            )
 
-            all_gene_outputs.append(outputs)
 
         # Final validation
         if len(all_gene_outputs) == 0:

@@ -1,20 +1,7 @@
 import networkx as nx
 import numpy as np
 import pandas as pd
-#import cvxpy as cvx
-
-cvx_install = False
-
-def cvxpy():
-    global cvx_install
-    try:
-        import cvxpy as cvx
-        cvx_install=True
-    except ImportError:
-        raise ImportError(
-            'Please install the cvxpy: `pip install -U cvxpy`.'
-            )
-
+import cvxpy as cvx
 
 def _root_nodes(directed_graph: nx.DiGraph):
     return set([n for n in directed_graph.nodes() if (directed_graph.in_degree(n) == 0)
@@ -29,7 +16,7 @@ def _end_nodes(directed_graph: nx.DiGraph):
 """
 MDS control for a directed network.
 Use efficient graph reduction and then solve the ILP problem using gurobi.
-A set S \\subset V of nodes in a graph G=(V,E) is a dominating set if every node v \\in V is either an element of S 
+A set S \subset V of nodes in a graph G=(V,E) is a dominating set if every node v \in V is either an element of S 
 or adjacent to an element of S.
 Refs: [1] Dominating scale-free networks with variable scaling exponent: heterogeneous networks are not difficult to control.
       New Journal of Physics, 2012.
@@ -81,12 +68,6 @@ def _MDS_graph_reduction(directed_graph: nx.DiGraph):
 
 
 def MDScontrol(directed_graph: nx.DiGraph, solver='GUROBI'):
-    cvxpy()
-    global cvx_install
-    if cvx_install==True:
-        global_imports("cvxpy","cvx")
-
-
     print('  Solving MDS problem...')
     directed_graph.remove_edges_from(nx.selfloop_edges(directed_graph))
     reduced_graph = nx.DiGraph(directed_graph)
@@ -126,6 +107,11 @@ def MDScontrol(directed_graph: nx.DiGraph, solver='GUROBI'):
         # elif solver == 'XPRESS':
         #        prob.solve(solver=cvx.XPRESS, verbose=False)
         #        print("optimal value with XPRESS:", prob.value)
+        elif solver == 'GLPK_MI':
+            # Solve with CLARABEL.
+            print('      Solving by GLPK_MI...(', end='')
+            prob.solve(solver=cvx.GLPK_MI, verbose=False)
+            print('optimal value with GLPK_MI:{},'.format(prob.value), end='  ')
         else:
             # Solve with SCIP
             print('      Inaccurate solver is selected! Now, solving by SCIP...(', end='')
@@ -146,11 +132,13 @@ def MDScontrol(directed_graph: nx.DiGraph, solver='GUROBI'):
 """
 FVS control for a directed network.
 Use efficient graph reduction and then solve the ILP problem using gurobi. 
-A set S \\subset V of nodes in a graph G=(V,E) is a feedback vertex set if the removal of these nodes leaves the graph
+A set S \subset V of nodes in a graph G=(V,E) is a feedback vertex set if the removal of these nodes leaves the graph
 without feedback loops.
-Refs: [1] Structure-based control of complex networks with nonlinear dynamics.
+Refs: [1] Dynamics and control at feedback vertex sets. ii: a faithful monitor to determine the diversity of molecular activities in regulatory networks.
+      Journal of Theoretical Biology, 2013
+      [2] Structure-based control of complex networks with nonlinear dynamics.
       Proceedings of the National Academy of Sciences, 2017
-      [2] On computing the minimum feedback vertex set of a directed graph by contraction operations.
+      [3] On computing the minimum feedback vertex set of a directed graph by contraction operations.
       IEEE Transactions on Computer-Aided Design of Integrated Circuits and Systems, 2000
       [ILP] An exact algorithm for selecting partial scan flip-flops. 1994
 """
@@ -283,12 +271,6 @@ def _MFVS_graph_reduction(directed_graph: nx.DiGraph, nodes_importance: pd.DataF
 
 
 def MFVScontrol(directed_graph: nx.DiGraph, nodes_importance: pd.DataFrame, solver='GUROBI'):
-    cvxpy()
-    global cvx_install
-    if cvx_install==True:
-        global_imports("cvxpy","cvx")
-
-
     print('  Solving MFVS problem...')
     # Source nodes are critical (driver) nodes
     critical_nodes = set()
@@ -353,6 +335,11 @@ def MFVScontrol(directed_graph: nx.DiGraph, nodes_importance: pd.DataFrame, solv
         # elif solver=='XPRESS':
         #    prob.solve(solver=cvx.XPRESS, verbose=False)
         #    print("optimal value with XPRESS:", prob.value)
+        elif solver == 'GLPK_MI':
+            # Solve with CLARABEL.
+            print('      Solving by GLPK_MI...(', end='')
+            prob.solve(solver=cvx.GLPK_MI, verbose=False)
+            print('optimal value with GLPK_MI:{},'.format(prob.value), end='  ')
         else:
             # Solve with SCIP
             print('      Inaccurate solver is selected. Now, solving by SCIP...(', end='')
@@ -420,12 +407,3 @@ def driver_regulators(GRN_nx: nx.DiGraph,
     drivers_df.sort_values(by='influence_score', ascending=False, inplace=True)
 
     return drivers_df, out_critical_genes, in_critical_genes
-
-
-def global_imports(modulename,shortname = None, asfunction = False):
-    if shortname is None: 
-        shortname = modulename
-    if asfunction is False:
-        globals()[shortname] = __import__(modulename)
-    else:        
-        globals()[shortname] = __import__(modulename)

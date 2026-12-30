@@ -1,26 +1,13 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
+import inspect
 import math
+from loguru import logger
 import os
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
-# See companion comment in model.py — defensive import to span the
-# pre/post-v4.45 transformers rename, with a local dataclass fallback.
-try:
-    from transformers.generation.utils import SampleDecoderOnlyOutput
-except ImportError:
-    try:
-        from transformers.generation.utils import (
-            GenerateDecoderOnlyOutput as SampleDecoderOnlyOutput,
-        )
-    except ImportError:
-        @dataclass
-        class SampleDecoderOnlyOutput:
-            sequences: Optional[torch.LongTensor] = None
-            scores: Optional[Tuple[torch.FloatTensor]] = None
-            attentions: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
-            hidden_states: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
+from transformers.generation.utils import SampleDecoderOnlyOutput
 
 
 class LayerNorm(nn.Module):
@@ -140,7 +127,7 @@ class scMulanModel_kv(nn.Module):
         self.epx_head = nn.Linear(config.n_embd, config.vocab_size, bias=False) # expr level
 
         if 'LOCAL_RANK' not in os.environ or os.environ['LOCAL_RANK'] == '0':
-            print("number of parameters: %.2fM" % (self.get_num_params()/1e6,))
+            logger.info("number of parameters: %.2fM" % (self.get_num_params()/1e6,))
 
         
     def get_num_params(self): 

@@ -3,11 +3,15 @@ Module to build a bioFAM model
 """
 
 from sys import path
-from time import time,sleep
-#from joblib import Parallel, delayed
+from time import time, sleep
+import numpy as np
+import scipy as s
 
-from .init_model import initModel
-from .utils import *
+# from joblib import Parallel, delayed
+
+from ..build_model.init_model import initModel
+from ..build_model.utils import *
+
 
 class buildModel(object):
     def __init__(self, data, dimensionalities, data_opts, model_opts, train_opts):

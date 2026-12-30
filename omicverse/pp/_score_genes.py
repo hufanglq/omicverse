@@ -41,6 +41,8 @@ def _sparse_nanmean(x, axis: int) -> np.ndarray:
 def _nan_means(x, *, axis: int, dtype=None) -> np.ndarray:
     if sparse.issparse(x):
         return np.array(_sparse_nanmean(x, axis=axis)).flatten()
+    elif hasattr(x, 'get') and callable(x.get):
+        x = x.get()
     return np.nanmean(np.asarray(x), axis=axis, dtype=dtype)
 
 

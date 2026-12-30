@@ -10,7 +10,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .serializable import Serializable
+"""Base genomic interval representation with one-based inclusive coordinates."""
+
+from serializable import Serializable
 
 from .normalization import normalize_chromosome, normalize_strand
 
@@ -42,10 +44,14 @@ class Locus(Serializable):
         start = int(start)
         end = int(end)
 
-        if start == 0:
-            raise ValueError("Expected start > 0 (using base 1 coordinates)")
-        elif end == 0:
-            raise ValueError("Expected end > 0 (using base 1 coordinates)")
+        if start <= 0:
+            raise ValueError(
+                "Expected start > 0 (using base 1 coordinates), got %d" % (start,)
+            )
+        elif end <= 0:
+            raise ValueError(
+                "Expected end > 0 (using base 1 coordinates), got %d" % (end,)
+            )
 
         if end < start:
             raise ValueError(
@@ -65,11 +71,14 @@ class Locus(Serializable):
     def __len__(self):
         return self.end - self.start + 1
 
+    def __bool__(self) -> bool:
+        return True
+
     def __eq__(self, other):
         if not isinstance(other, Locus):
             raise TypeError(
                 "Cannot compare %s and %s"
-                % (self.__class__.__name__, other.__class.__name__)
+                % (self.__class__.__name__, other.__class__.__name__)
             )
         return (
             self.contig == other.contig
@@ -85,7 +94,7 @@ class Locus(Serializable):
         if not isinstance(other, Locus):
             raise TypeError(
                 "Cannot compare %s and %s"
-                % (self.__class__.__name__, other.__class.__name__)
+                % (self.__class__.__name__, other.__class__.__name__)
             )
         return self.to_tuple() < other.to_tuple()
 
@@ -96,7 +105,7 @@ class Locus(Serializable):
         if not isinstance(other, Locus):
             raise TypeError(
                 "Cannot compare %s and %s"
-                % (self.__class__.__name__, other.__class.__name__)
+                % (self.__class__.__name__, other.__class__.__name__)
             )
         return self.to_tuple() > other.to_tuple()
 
@@ -199,10 +208,15 @@ class Locus(Serializable):
         else:
             return 0
 
-    def distance_to_locus(self, other):
-        if not self.can_overlap(other.contig, other.strand):
-            # if two loci are on different contigs or strands,
-            # can't compute a distance between them
+    def distance_to_locus(self, other, ignore_strand=False):
+        """
+        Distance between two loci. Returns infinity for loci on different
+        contigs, and (by default) for loci on opposite strands of the same
+        contig. Pass ``ignore_strand=True`` to compute a strand-invariant
+        distance between loci on the same contig.
+        """
+        strand = None if ignore_strand else other.strand
+        if not self.can_overlap(other.contig, strand):
             return float("inf")
         return self.distance_to_interval(other.start, other.end)
 
@@ -222,6 +236,37 @@ class Locus(Serializable):
         return self.overlaps(
             other_locus.contig, other_locus.start, other_locus.end, other_locus.strand
         )
+
+    def overlap_length(self, other, ignore_strand=False):
+        """
+        Number of overlapping base positions between this locus and ``other``.
+        Returns 0 when the loci do not overlap, are on different contigs, or
+        (by default) are on opposite strands. Pass ``ignore_strand=True`` to
+        count overlap regardless of strand.
+        """
+        strand = None if ignore_strand else other.strand
+        if not self.can_overlap(other.contig, strand):
+            return 0
+        return max(0, min(self.end, other.end) - max(self.start, other.start) + 1)
+
+    def intersect(self, other, ignore_strand=False):
+        """
+        Return a new :class:`Locus` covering the inclusive-inclusive
+        overlap between this locus and ``other``, or ``None`` if they do
+        not overlap. Mirrors bedtools' ``intersect`` for a single pair.
+
+        Different contigs always return ``None``. Different strands return
+        ``None`` unless ``ignore_strand=True`` is passed, in which case the
+        result is reported on this locus's strand.
+        """
+        strand = None if ignore_strand else other.strand
+        if not self.can_overlap(other.contig, strand):
+            return None
+        start = max(self.start, other.start)
+        end = min(self.end, other.end)
+        if start > end:
+            return None
+        return Locus(contig=self.contig, start=start, end=end, strand=self.strand)
 
     def contains(self, contig, start, end, strand=None):
         return (

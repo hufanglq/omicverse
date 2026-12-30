@@ -2195,7 +2195,7 @@ class VIA:
         self.root = []
         large_components = []
         for comp_i in range(n_components):
-            loc_compi = np.where(labels_cc == comp_i)[0]
+            loc_compi = np.where(labels_cc == comp_i)[0].tolist()
 
             if len(loc_compi) > 1:  # need at least 2 nodes in in a component to make edges
                 large_components.append(comp_i)
@@ -2205,7 +2205,7 @@ class VIA:
 
         for comp_i in large_components:  # range(n_components):
             print(f'{datetime.now()}\tcomponent number', comp_i, 'out of ', large_components)
-            loc_compi = np.where(labels_cc == comp_i)[0]
+            loc_compi = np.where(labels_cc == comp_i)[0].tolist()
 
             a_i = df_graph.iloc[loc_compi][loc_compi].values  # transition matrix of relevant component
             # A_velo, CSM = velocity_transition(A=a_i, V=velocity_mean,   G=gene_mean)  # velocity directed transition matrix

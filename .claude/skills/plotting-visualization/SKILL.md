@@ -14,6 +14,18 @@ Leverage this skill when a user wants help recreating or adapting plots from the
 
 It covers how to configure OmicVerse's plotting style, choose colors from the Forbidden City palette, and generate bulk as well as single-cell specific figures.
 
+## Return-value convention (important)
+
+- `ov.pl.embedding(...)`, `ov.pl.umap(...)`, `ov.pl.tsne(...)`, `ov.pl.pca(...)` return **a single `matplotlib.axes.Axes`**
+  (or a list of Axes when `color` is a list). Write `ax = ov.pl.umap(adata, ...)`.
+  Do **NOT** write `fig, ax = ov.pl.umap(...)` - it raises
+  `TypeError: cannot unpack non-iterable Axes object`.
+- Most other OmicVerse plotting helpers return `(fig, ax)`: `ov.pl.ccc_network_plot`, `ov.pl.ccc_heatmap`,
+  `ov.pl.ccc_stat_plot`, `ov.pl.branch_streamplot`, `ov.pl.trajectory_graph`, `ov.pl.trajectory_projection`,
+  `ov.pl.boxplot`, `ov.pl.upset`, `ov.pl.stacking_vol`, `ov.pl.perturb_*`, `ov.pl.dynamic_heatmap`,
+  `ov.pl.funky_heatmap`. `ov.pl.plot_spatial` returns a `fig`.
+- For a Figure out of the embedding helpers use `ax.get_figure()` or `ov.pl.embedding(..., return_fig=True)`.
+
 ## Instructions
 1. **Set up the plotting environment**
    - Import `omicverse as ov`, `matplotlib.pyplot as plt`, and other libraries required by the user's request (`pandas`, `seaborn`, `scanpy`, etc.).

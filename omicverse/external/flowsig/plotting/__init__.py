@@ -1,1 +1,8 @@
-from ._plotting import subset_for_flow_type,plot_intercellular_flows_from_inflows, plot_intercellular_flows_from_gems, plot_intercellular_flows_from_outflows
+from ._plotting import plot_differentially_flowing_signals, plot_intercellular_flows, plot_intercellular_cre_flows
+
+__all__ = [
+    "plot_differentially_flowing_signals",
+    "plot_intercellular_flows",
+    "plot_intercellular_cre_flows"
+]
+from ._plotting import subset_for_flow_type  # vendored: omicverse adds this export

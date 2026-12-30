@@ -1,20 +1,20 @@
-import scanpy as sc
+from anndata import AnnData
 import numpy as np
-
-import torch
-#from tensorflow_probability import math as tm
-#tfk = tm.psd_kernels
-#import spatial_factorization as sf
+import pandas as pd
+# import pyliger
 from typing import Optional
 from scipy.sparse import csr_matrix
-from ._townes_nsf_utils import *
 from sklearn.decomposition import NMF
+try:
+    import mofaflex as mfl
+except Exception:  # vendored: optional
+    mfl = None
 
-def construct_gems_using_pyliger(adata: sc.AnnData,
+def construct_gems_using_pyliger(adata: AnnData,
                                 n_gems: int,
                                 layer_key: str,
                                 condition_key: str):
-    import pyliger
+
     conditions = adata.obs[condition_key].unique().tolist()
     ad = adata.copy()
 
@@ -25,7 +25,7 @@ def construct_gems_using_pyliger(adata: sc.AnnData,
     # Create LIGER object
     adata_list = []
     for cond in conditions:
-        adata_cond =  adata[adata.obs[condition_key] == cond].copy()
+        adata_cond =  ad[ad.obs[condition_key] == cond].copy()
         adata_cond.uns['sample_name'] = cond
         adata_list.append(adata_cond)
 
@@ -57,66 +57,84 @@ def construct_gems_using_pyliger(adata: sc.AnnData,
     adata.uns['pyliger_info']['n_gems'] =  n_gems
     adata.obsm['X_gem'] = X_gem
 
-def construct_gems_using_nsf(adata: sc.AnnData,
+def construct_gems_using_nsf(adata: AnnData,
                             n_gems: int,
                             layer_key: str,
                             spatial_key: str = "spatial",
-                            n_inducing_pts: int = 500,
-                            length_scale: float = 10.0):
-    import spatial_factorization as sf
-    import gpytorch
+                            sample_key: Optional[str] = None,
+                            n_inducing_pts: int = 100,
+                            weight_prior: str = 'Horseshoe',
+                            factor_prior: str = 'GP',
+                            likelihood: str = 'NegativeBinomial',
+                            kernel: str = 'Matern'):
+
     ad = adata.copy()
+    ad.X = csr_matrix(ad.layers[layer_key].copy())
+
+    group_views = {}
+    if sample_key is not None:
+        for samp in ad.obs[sample_key].unique():
+            group_views[samp] = {'rna': adata[adata.obs[sample_key] == samp].copy()}
     
-    X = ad.obsm[spatial_key]
-    # Take raw count data for NSF
-    training_fraction = 1.0
-    D, Dval = anndata_to_train_val(ad,
-                                   layer=layer_key,
-                                   train_frac=training_fraction,
-                                   flip_yaxis=True)
-    Ntr, J = D["Y"].shape
-    Xtr = D["X"]
-    ad = adata[:Ntr, :]
+    else:
+        group_views['all'] = {'rna': ad.copy()}
+
+    data_opts = mfl.DataOptions(
+        scale_per_group=True,
+        covariates_obsm_key=spatial_key,
+        plot_data_overview=False,
+    )
+
+
+    model_opts = mfl.ModelOptions(
+        n_factors=n_gems,
+        weight_prior=weight_prior,
+        factor_prior=factor_prior,
+        likelihoods=likelihood,
+        nonnegative_weights=True,
+        nonnegative_factors=True,
+    )
+
+    training_opts = mfl.TrainingOptions(
+        batch_size=10000,
+        max_epochs=1000,
+        save_path=f'flowsig_spatial_gems.h5'
+    )
+
+    smooth_opts = mfl.SmoothOptions(
+        n_inducing=n_inducing_pts,
+        kernel=kernel,
+    )
+
+    model = mfl.MOFAFLEX(
+        group_views,
+        data_opts,
+        model_opts,
+        training_opts,
+        smooth_opts,
+    )
+
+    weights = model.get_weights()
+    factors = model.get_factors()
+
+    if sample_key is not None:
+        factors_joined = []
+        for samp in adata.obs['sample'].unique():
+            factors_joined.append(factors[samp])
+
+        factors_joined = pd.concat(factors_joined)
+    else:
+        factors_joined = factors['all']
+
+    factors_joined = factors_joined.loc[adata.obs_names] # Paranoia
+
+    adata.uns['nsf_info'] = {}
+    adata.uns['nsf_info']['vars'] = ad.var_names.tolist()
+    adata.uns['nsf_info']['n_gems'] =  n_gems
+    adata.obsm['X_gem'] = factors_joined
+    adata.varm['H_gem'] = weights['rna'].T
     
-    # Convert to PyTorch tensors
-    Dtf = prepare_datasets_torch(D, Dval=Dval)
-
-    Z = kmeans_inducing_pts(Xtr, n_inducing_pts)
-    M = Z.shape[0]  # number of inducing points
-
-    # Define the Matern 3/2 kernel using gpytorch
-    class MaternThreeHalvesKernel(gpytorch.kernels.MaternKernel):
-        def __init__(self, **kwargs):
-            super(MaternThreeHalvesKernel, self).__init__(nu=1.5, **kwargs)
-
-    ker = MaternThreeHalvesKernel(lengthscale=length_scale)
-
-    fit = sf.SpatialFactorization(J, n_gems, Z, psd_kernel=ker, length_scale=length_scale, nonneg=True, lik="poi")
-    fit.init_loadings(D["Y"], X=Xtr, sz=D["sz"], shrinkage=0.3)
-    tro = sf.ModelTrainer(fit)
-    tro.train_model(*Dtf, status_freq=50)  # about 3 mins
-
-    insf = interpret_nsf(fit, Xtr, S=100, lda_mode=False)
-
-    adata.uns['nsf_info'] = insf
-    adata.uns['nsf_info']['vars'] = adata.var_names.tolist()
-    adata.uns['nsf_info']['n_gems'] = n_gems
-    adata.obsm['X_gem'] = insf['factors']
-
-# Helper function to convert datasets to PyTorch tensors
-def prepare_datasets_torch(D, Dval=None):
-    Dtorch = {
-        "X": torch.tensor(D["X"], dtype=torch.float32),
-        "Y": torch.tensor(D["Y"], dtype=torch.float32),
-        "sz": torch.tensor(D["sz"], dtype=torch.float32)
-    }
-    if Dval is not None:
-        Dtorch["Xval"] = torch.tensor(Dval["X"], dtype=torch.float32)
-        Dtorch["Yval"] = torch.tensor(Dval["Y"], dtype=torch.float32)
-        Dtorch["szval"] = torch.tensor(Dval["sz"], dtype=torch.float32)
-    return Dtorch
-
-def construct_gems_using_nmf(adata: sc.AnnData,
+def construct_gems_using_nmf(adata: AnnData,
                                 n_gems: int,
                                 layer_key: str, 
                                 random_state: int = 0,
@@ -148,3 +166,34 @@ def construct_gems_using_nmf(adata: sc.AnnData,
                              'totals':W_sum}
 
     adata.obsm['X_gem'] = W_lda
+
+def construct_gems_using_cnmf(adata: AnnData,
+                              n_gems: int, 
+                              usage_norms: np.ndarray | pd.DataFrame,
+                              spectra_scores:  np.ndarray | pd.DataFrame,
+                              spectra_tpm:  np.ndarray | pd.DataFrame,
+                              cnmf_vars: Optional[list] = None):
+
+    if isinstance(spectra_scores, np.ndarray) and cnmf_vars is None:
+        raise(ValueError("Must provide cNMF vars list if spectra_scores is a numpy array"))
+    else:
+        cnmf_vars = spectra_scores.index.tolist()
+        spectra_scores = spectra_scores.values
+        spectra_tpm = spectra_tpm.values
+        
+    cnmf_info = {'spectra_score': spectra_scores,
+                 'spectra_tpm': spectra_tpm,
+                 'n_gems': n_gems,
+                 'vars': cnmf_vars}
+
+    adata.uns['cnmf_info'] = cnmf_info
+
+    # Account for the fact that usage_norm could be a Pandas dataframe
+    if isinstance(usage_norms, pd.DataFrame):
+        usage_norms = usage_norms.values
+    elif isinstance(usage_norms, np.ndarray):
+        pass
+    else:
+        raise ValueError("usage_norms must be a NumPy array or Pandas dataframe")
+    
+    adata.obsm['X_gem'] = usage_norms

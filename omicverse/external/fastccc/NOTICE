@@ -1,6 +1,9 @@
-omicverse.external.fastccc is a re-implementation of FastCCC 1.0.1
-(https://github.com/Svvord/FastCCC, commit e63c386), distributed under the
-MIT License:
+omicverse.external.fastccc is a re-implementation of FastCCC 1.1.0
+(https://github.com/Svvord/FastCCC), distributed under the MIT License.
+Ported from 1.0.1 to 1.1.0: tail probabilities from the survival function
+instead of ``1 - cdf``, an exact normal tail beyond the discretised support of a
+complex, the closed-form order-statistic null, and the ACAT conventions in the
+Cauchy combination (``small_p_method="legacy"`` restores the 1.0.x rule):
 
     MIT License
 

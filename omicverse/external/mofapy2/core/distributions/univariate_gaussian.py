@@ -1,7 +1,10 @@
 import numpy as np
+import scipy as s
+import scipy.stats as stats
 from .basic_distributions import Distribution
 
 from ... import config
+
 
 class UnivariateGaussian(Distribution):
     """

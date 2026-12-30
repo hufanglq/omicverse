@@ -8,6 +8,7 @@ import scanpy as sc
 import pandas as pd
 import sys
 import numpy as np
+from loguru import logger
 import scipy.sparse as sp
 import os
 from tqdm import tqdm
@@ -102,7 +103,8 @@ def GeneSymbolUniform(input_adata=None, input_path=None, ref_table_path=None,
     output_dir = os.path.abspath(output_dir)
     
     log_format = "{message}"
-    print(log_format)
+    logger.remove()
+    logger.add(sys.stdout,format=log_format)
 
     
     # *--------------------Load reference table--------------------*
@@ -133,7 +135,7 @@ def GeneSymbolUniform(input_adata=None, input_path=None, ref_table_path=None,
     # *--------------------Load query data--------------------*
     if input_path is None and input_adata is None:
         # Neither of the input data form is given
-        print("Error: No input data is given.")
+        logger.error("Error: No input data is given.")
         return(-1)
     elif not input_adata is None:
         # if adata is given, the input_path will be igored.
@@ -143,7 +145,7 @@ def GeneSymbolUniform(input_adata=None, input_path=None, ref_table_path=None,
         
     query_data = adata_input.X
     query_gene_list = np.array(adata_input.var_names)
-    print(f"The shape of query data is: {query_data.shape}")
+    logger.info(f"The shape of query data is: {query_data.shape}")
     # logger.info("Print out first 5 genes in query data, in case something wrong happens in data loading: ")
     # logger.info(query_gene_list[:5])
     # print("Finished")
@@ -164,10 +166,10 @@ def GeneSymbolUniform(input_adata=None, input_path=None, ref_table_path=None,
     total_gene_list.sort()
 
     # Print the length of the gene list
-    print(f"The length of reference gene_list is: {len(total_gene_list)}")
+    logger.info(f"The length of reference gene_list is: {len(total_gene_list)}")
 
     # *--------------------Performing Gene Symbol Uniform--------------------*
-    print("Performing gene symbol uniform, this step may take several minutes")
+    logger.info("Performing gene symbol uniform, this step may take several minutes")
 
     # Create a DataFrame to store gene appearances
     gene_appearance_dict = {key: [] for key in total_gene_list}
@@ -239,7 +241,7 @@ def GeneSymbolUniform(input_adata=None, input_path=None, ref_table_path=None,
 
 
     # *--------------------Build output data--------------------*
-    print("Building output data, this step may take several minutes")
+    logger.info("Building output data, this step may take several minutes")
 
     n_row = query_data.shape[0]
     n_col = len(total_gene_list)
@@ -272,21 +274,21 @@ def GeneSymbolUniform(input_adata=None, input_path=None, ref_table_path=None,
     # Construct the sparse matrix from the three lists
    
     if n_row >= 1e5:
-        print(f"Because the number of cells is very large, we construct the sparse matrix parallelly with {n_threads} threads")
+        logger.info(f"Because the number of cells is very large, we construct the sparse matrix parallelly with {n_threads} threads")
         result_data = parallel_sparse_matrix(result_data_values, result_data_rows, result_data_cols, n_row, n_col,n_threads)
     else:
         result_data = sp.csr_matrix((result_data_values, (result_data_rows, result_data_cols)), shape=(n_row, n_col))
-    print(f"Shape of output data is {result_data.shape}. It should have 42117 genes with cell number unchanged.")
+    logger.info(f"Shape of output data is {result_data.shape}. It should have 42117 genes with cell number unchanged.")
     
      # *--------------------Build output data--------------------*
     adata_output = sc.AnnData(X=result_data,obs=adata_input.obs,var=pd.DataFrame(index=total_gene_list))
 
     adata_output.write(os.path.join(output_dir,"{}_uniformed.h5ad".format(output_prefix)))
-    print(f"h5ad file saved in:{os.path.join(output_dir,f'{output_prefix}_uniformed.h5ad')}" )
+    logger.info(f"h5ad file saved in:{os.path.join(output_dir,f'{output_prefix}_uniformed.h5ad')}" )
     
     if print_report:
         report.to_csv(os.path.join(output_dir,"{}_report.csv".format(output_prefix)))
-        print(f"report file saved in: {os.path.join(output_dir,f'{output_prefix}_report.csv')}")
+        logger.info(f"report file saved in: {os.path.join(output_dir,f'{output_prefix}_report.csv')}")
         
     return(adata_output)
     

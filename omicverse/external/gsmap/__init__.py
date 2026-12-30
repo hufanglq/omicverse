@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-"""Vendored gsMap integration core for OmicVerse."""
+"""Vendored gsMap integration core for OmicVerse.
+
+Algorithmically aligned with upstream gsMap 1.73.8 (see tools/patch_gsmap_1738.py,
+which ports the 1.73.8 N_over_Nbar correction into spatial_ldsc.py).
+"""
+
+# Upstream gsMap release this vendored rewrite tracks:
+__upstream_version__ = "1.73.8"
 
 from ._config import (
     CauchyCombinationConfig,

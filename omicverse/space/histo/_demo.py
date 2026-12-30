@@ -48,16 +48,101 @@ def _base_for(section: int) -> str:
 
 
 def _default_dir(section: int = 1) -> Path:
-    base = os.environ.get("OV_HISTO_CACHE", Path.home() / ".cache" / "omicverse" / "histo")
+    base = os.environ.get(
+        "OV_HISTO_CACHE",
+        Path("/mnt/md0/data_like001/.cache/omicverse/histo"),
+    )
     return Path(base) / "he_zoo" / _DIR_TMPL[section]
 
 
-def _download(target: Path, url: str) -> None:
+_DL_RETRIES = 5
+_DL_CHUNK = 1 << 20          # 1 MiB
+_DL_UA = "Mozilla/5.0 (X11; Linux x86_64) omicverse-he-zoo/1.0"
+
+
+def _remote_size(url: str, timeout: int = 30) -> int | None:
+    """Content-Length of ``url`` in bytes, or None if the server hides it."""
     import urllib.request
-    target.parent.mkdir(parents=True, exist_ok=True)
+
+    req = urllib.request.Request(url, method="HEAD",
+                                 headers={"User-Agent": _DL_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            n = r.headers.get("Content-Length")
+            return int(n) if n is not None else None
+    except Exception:
+        return None
+
+
+def _is_complete(target: Path, remote_size: int | None) -> bool:
+    """True only when the file exists and matches the advertised size.
+
+    A bare ``exists()`` check is not enough: an interrupted transfer leaves a
+    truncated file behind that every later call would happily reuse, and the
+    failure only shows up much later when the reader parses it.
+    """
     if not target.exists() or target.stat().st_size < 1024:
-        print(f"  downloading {target.name} …", flush=True)
-        urllib.request.urlretrieve(url, target)
+        return False
+    if remote_size is None:          # server gave no size -> trust the local file
+        return True
+    return target.stat().st_size == remote_size
+
+
+def _download(target: Path, url: str) -> None:
+    """Download ``url`` to ``target``, resuming and retrying on failure."""
+    import urllib.request
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    remote = _remote_size(url)
+
+    if _is_complete(target, remote):
+        return
+    if target.exists():
+        have = target.stat().st_size
+        if remote is not None and have < remote:
+            print(f"  resuming {target.name} ({have:,}/{remote:,} bytes) …",
+                  flush=True)
+        else:
+            print(f"  re-downloading {target.name} (stale partial file) …",
+                  flush=True)
+    else:
+        print(f"  downloading {target.name}"
+              + (f" ({remote:,} bytes)" if remote else "") + " …", flush=True)
+        target.unlink(missing_ok=True)
+
+    last_err = None
+    for attempt in range(1, _DL_RETRIES + 1):
+        have = target.stat().st_size if target.exists() else 0
+        if remote is not None and have > remote:
+            target.unlink()          # larger than advertised -> start over
+            have = 0
+        if remote is not None and have == remote:
+            return
+        headers = {"User-Agent": _DL_UA}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as r, \
+                    open(target, "ab" if have else "wb") as fh:
+                got = 0
+                while True:
+                    chunk = r.read(_DL_CHUNK)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    got += len(chunk)
+            if remote is None or target.stat().st_size == remote:
+                return
+            last_err = OSError(
+                f"size mismatch: {target.stat().st_size:,} != {remote:,}")
+        except Exception as exc:     # network hiccup, server dropped us, …
+            last_err = exc
+        if attempt < _DL_RETRIES:
+            print(f"  retry {attempt}/{_DL_RETRIES - 1} for {target.name}: "
+                  f"{type(last_err).__name__}: {last_err}", flush=True)
+    raise OSError(f"failed to download {url} -> {target} after "
+                  f"{_DL_RETRIES} attempts: {last_err}")
 
 
 @register_function(

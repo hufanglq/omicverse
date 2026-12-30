@@ -833,7 +833,7 @@ def batch_func(func, inputs, num_outputs, split_size = 500):
         inputs_i = []
         for input in inputs:
             #print(type(input), input.shape)
-            if input==None or input == (None, None) or input == (None, None, None) or input == (None, None, None, None) or type(input) == int or type(input) == float or (type(input) != tuple and len(input.shape)) == 1:
+            if input is None or (type(input) == tuple and all(x is None for x in input)) or type(input) in (int, float) or (type(input) != tuple and len(input.shape) == 1):
                 inputs_i.append(input)
             elif type(input) == tuple:
                 #print(input)

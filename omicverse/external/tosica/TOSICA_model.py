@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import copy
 from .customized_linear import CustomizedLinear
-
+from einops import rearrange
 import random
 import numpy as np
 import pandas as pd
@@ -37,7 +37,6 @@ class FeatureEmbed(nn.Module):
         self.fe = CustomizedLinear(self.mask)
         self.norm = norm_layer(embed_dim) if norm_layer else nn.Identity()
     def forward(self, x):
-        from einops import rearrange
         num_cells = x.shape[0]
         x = rearrange(self.fe(x), 'h (w c) -> h c w ', c=self.num_patches)
         x = self.norm(x)
@@ -65,7 +64,7 @@ class Attention(nn.Module):
         q, k, v = qkv[0], qkv[1], qkv[2]
         attn = (q @ k.transpose(-2, -1)) * self.scale
         attn = attn.softmax(dim=-1)
-        weights = attn
+        weights = attn.detach()
         attn = self.attn_drop(attn)
         x = (attn @ v).transpose(1, 2).reshape(B, N, C)
         x = self.proj(x)
@@ -118,30 +117,23 @@ class Block(nn.Module):
 
 def get_weight(att_mat):
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    att_mat = torch.stack(att_mat).squeeze(1)
-    #print(att_mat.size())
+    att_mat = torch.stack(att_mat)#.squeeze(1)
     # Average the attention weights across all heads.
     att_mat = torch.mean(att_mat, dim=2)
-    #print(att_mat.size())
     # To account for residual connections, we add an identity matrix to the
     # attention matrix and re-normalize the weights.
     residual_att = torch.eye(att_mat.size(3))
     aug_att_mat = att_mat.to(device) + residual_att.to(device)
     aug_att_mat = aug_att_mat / aug_att_mat.sum(dim=-1).unsqueeze(-1)
-    #print(aug_att_mat.size())
     # Recursively multiply the weight matrices
     joint_attentions = torch.zeros(aug_att_mat.size()).to(device)
     joint_attentions[0] = aug_att_mat[0]
     
     for n in range(1, aug_att_mat.size(0)):
         joint_attentions[n] = torch.matmul(aug_att_mat[n], joint_attentions[n-1])
-
-    #print(joint_attentions.size())
     # Attention from the output token to the input space.
     v = joint_attentions[-1]
-    #print(v.size())
     v = v[:,0,1:]
-    #print(v.size())
     return v
 
 class Transformer(nn.Module):
@@ -265,3 +257,4 @@ def scTrans_model(num_classes, num_genes, mask, embed_dim=48,depth=2,num_heads=4
                         drop_ratio=0.5, attn_drop_ratio=0.5, drop_path_ratio=0.5,
                         representation_size=embed_dim if has_logits else None)
     return model
+

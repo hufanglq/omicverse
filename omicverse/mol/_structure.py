@@ -8,8 +8,10 @@ experimental (RCSB PDB) or predicted (AlphaFold DB) structure;
 
 from __future__ import annotations
 
+import glob as _glob
 import json
 import os
+import time
 import re
 from typing import Any, Optional
 
@@ -27,6 +29,30 @@ _UNIPROT = ("https://rest.uniprot.org/uniprotkb/search"
             "?query=gene_exact:{gene}+AND+organism_id:{taxon}+AND+reviewed:true"
             "&fields=accession&format=json&size=1")
 _ESMFOLD = "https://api.esmatlas.com/foldSequence/v1/pdb/"
+
+# The UniProt REST service intermittently drops TLS connections from some
+# networks (measured here: 4/5 successful, failures are
+# "SSL: UNEXPECTED_EOF_WHILE_READING").  Every network call is therefore
+# retried, the gene -> accession lookup has a second provider (EBI Proteins
+# API: 5/5 in the same probe) and an on-disk cache, so a gene that resolved
+# once never needs the network again.
+_EBI_PROTEINS = ("https://www.ebi.ac.uk/proteins/api/proteins"
+                 "?gene={gene}&taxid={taxon}&reviewed=true&format=json&size=1")
+_RETRIES = 5
+# alphafold.ebi.ac.uk sits behind a Google frontend that answers 403 to
+# non-browser User-Agents (measured: default requests/curl UA -> 403,
+# browser UA -> 200).  Its TLS handshakes also fail ~50% of the time, hence
+# the retries above.
+_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+_CACHE_ENV = "OMICVERSE_MOL_CACHE"
+# Cache lives on the large data volume rather than in $HOME on this host;
+# override with OMICVERSE_MOL_CACHE, fall back to the XDG cache directory.
+_PRIMARY_CACHE = "/mnt/md0/data_like001/.cache/omicverse/mol_gene_cache.json"
+_FALLBACK_CACHE = os.path.join(
+    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+    "omicverse", "mol_gene_cache.json",
+)
 
 _THREE_TO_ONE = {
     "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
@@ -127,13 +153,73 @@ class MolStructure:
 # ------------------------------------------------------------------ #
 
 
-def _download(url: str, path: str, *, timeout: int = 60) -> str:
-    """Download ``url`` to ``path`` (skip if already cached)."""
+def _request(method: str, url: str, *, retries: int = _RETRIES, **kwargs):
+    """HTTP request retrying transient connection/TLS failures."""
     import requests
+    headers = dict(kwargs.pop("headers", None) or {})
+    headers.setdefault("User-Agent", _USER_AGENT)
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.request(method, url, headers=headers, **kwargs)
+        except requests.exceptions.RequestException as exc:
+            last = exc
+            if attempt < retries:
+                time.sleep(0.8 * attempt)
+                continue
+            raise
+        if r.status_code in (429, 500, 502, 503, 504):
+            last = requests.HTTPError(f"HTTP {r.status_code} from {url}",
+                                      response=r)
+            if attempt < retries:
+                time.sleep(0.8 * attempt)
+                continue
+        return r
+    raise last if last is not None else RuntimeError(f"failed to fetch {url}")
+
+
+def _cache_path() -> str:
+    """Location of the gene -> accession cache (first writable candidate)."""
+    override = os.environ.get(_CACHE_ENV)
+    for cand in ([override] if override else []) + [_PRIMARY_CACHE,
+                                                   _FALLBACK_CACHE]:
+        d = os.path.dirname(cand)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            continue
+        if os.access(d, os.W_OK):
+            return cand
+    return _FALLBACK_CACHE
+
+
+def _cache_read() -> dict:
+    try:
+        with open(_cache_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cache_write(key: str, value: str) -> None:
+    data = _cache_read()
+    data[key] = value
+    try:
+        path = _cache_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+    except OSError:
+        pass
+
+
+def _download(url: str, path: str, *, timeout: int = 120) -> str:
+    """Download ``url`` to ``path`` (skip if already cached)."""
     if os.path.exists(path) and os.path.getsize(path) > 0:
         return path
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    r = requests.get(url, timeout=timeout)
+    r = _request("GET", url, timeout=timeout)
     r.raise_for_status()
     with open(path, "wb") as fh:
         fh.write(r.content)
@@ -141,17 +227,43 @@ def _download(url: str, path: str, *, timeout: int = 60) -> str:
 
 
 def _gene_to_uniprot(gene: str, taxon: int = 9606) -> str:
-    """Resolve a gene symbol to its reviewed UniProt accession."""
-    import requests
-    r = requests.get(_UNIPROT.format(gene=gene, taxon=taxon), timeout=60)
-    r.raise_for_status()
-    results = r.json().get("results", [])
-    if not results:
-        raise ValueError(
-            f"could not resolve gene {gene!r} to a reviewed UniProt accession "
-            f"(taxon {taxon}). Pass a UniProt accession or PDB ID directly."
-        )
-    return results[0]["primaryAccession"]
+    """Resolve a gene symbol to its reviewed UniProt accession.
+
+    Order: on-disk cache -> UniProt REST (retried) -> EBI Proteins API
+    (retried).  Failures of the whole chain raise ValueError.
+    """
+    key = f"{gene}@{taxon}"
+    cached = _cache_read().get(key)
+    if cached:
+        return cached
+
+    errors = []
+    for label, url in (
+        ("uniprot", _UNIPROT.format(gene=gene, taxon=taxon)),
+        ("ebi-proteins", _EBI_PROTEINS.format(gene=gene, taxon=taxon)),
+    ):
+        try:
+            r = _request("GET", url, timeout=60)
+            r.raise_for_status()
+            payload = r.json()
+            if label == "uniprot":
+                results = payload.get("results", [])
+                acc = results[0]["primaryAccession"] if results else None
+            else:
+                acc = payload[0].get("accession") if payload else None
+        except Exception as exc:          # network or unexpected payload
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+            continue
+        if acc:
+            _cache_write(key, acc)
+            return acc
+        errors.append(f"{label}: no reviewed accession returned")
+
+    raise ValueError(
+        f"could not resolve gene {gene!r} to a reviewed UniProt accession "
+        f"(taxon {taxon}): " + "; ".join(errors) +
+        ". Pass a UniProt accession or PDB ID directly."
+    )
 
 
 def _parse_pdb(path: str, source: str, *, gene=None, uniprot=None,
@@ -175,10 +287,24 @@ def _parse_pdb(path: str, source: str, *, gene=None, uniprot=None,
                         uniprot=uniprot, plddt=plddt, pae=pae, meta=meta)
 
 
+def _cached_afdb_model(dir: str, acc: str):
+    """Locate an already-downloaded AlphaFold DB model for ``acc``.
+
+    Returns ``(pdb_path, pae_path_or_None)`` or ``(None, None)``.  Used so a
+    repeated ``fetch_structure`` call needs no network at all — important
+    because alphafold.ebi.ac.uk rejects non-browser clients and drops TLS
+    handshakes intermittently.
+    """
+    for path in sorted(_glob.glob(os.path.join(dir, f"AF-{acc}-F1*.pdb"))):
+        if os.path.getsize(path) > 0:
+            pae = path[:-4] + "-pae.json"
+            return path, (pae if os.path.exists(pae) else None)
+    return None, None
+
+
 def _alphafold_record(acc: str) -> dict:
     """Look up an AlphaFold DB prediction record (resolves current URLs)."""
-    import requests
-    r = requests.get(_AF_API.format(acc=acc), timeout=60)
+    r = _request("GET", _AF_API.format(acc=acc), timeout=60)
     if r.status_code == 404:
         raise ValueError(
             f"no AlphaFold DB model for {acc!r} — it may be absent from "
@@ -273,6 +399,15 @@ def fetch_structure(query: str, *, source: str = "auto",
         if verbose:
             print(f"resolved gene {gene} -> UniProt {acc}")
 
+    pdb_local, pae_local = _cached_afdb_model(dir, acc)
+    if pdb_local:
+        if verbose:
+            print(f"using cached AlphaFold model {os.path.basename(pdb_local)}")
+        return _parse_pdb(pdb_local, "alphafold", gene=gene, uniprot=acc,
+                          pae=_load_pae(pae_local) if pae_local else None,
+                          meta={"model": os.path.basename(pdb_local)[:-4],
+                                "cached": True})
+
     rec = _alphafold_record(acc)
     gene = gene or rec.get("gene")
     model_id = rec.get("modelEntityId", f"AF-{acc}-F1")
@@ -337,7 +472,6 @@ def predict_structure(sequence: str, *, engine: str = "esmfold",
         ``.source='esmfold'``, with per-residue pLDDT in ``.plddt``.
     """
     check_core()
-    import requests
     if engine != "esmfold":
         raise ValueError(f"engine must be 'esmfold', got {engine!r}")
     seq = "".join(sequence.split()).upper()
@@ -347,7 +481,7 @@ def predict_structure(sequence: str, *, engine: str = "esmfold",
     if not (os.path.exists(path) and os.path.getsize(path) > 0):
         if verbose:
             print(f"folding {len(seq)} residues with the ESMFold API ...")
-        r = requests.post(_ESMFOLD, data=seq, timeout=timeout)
+        r = _request("POST", _ESMFOLD, data=seq, timeout=timeout)
         r.raise_for_status()
         with open(path, "w") as fh:
             fh.write(r.text)

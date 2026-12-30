@@ -73,25 +73,17 @@ def lazy(
     print(f"🔧 The mode of lazy is {mode}")
     # step 0: check packages:
     try:
-        import louvain
+        import louvain as _lv
     except:
         print("❌ Louvain package not found, we will install it now")
         import pip
 
         pip.main(["install", "louvain"])
-        import louvain
-
-    try:
-        import louvain
-    except:
-        print("❌ louvain package not found, we will install it now")
-        import pip
-
-        pip.main(["install", "louvain"])
-        import louvain
+        import louvain as _lv
 
     print("✅ All packages used in lazy are installed")
 
+    # [fix_lazy_params_record]
     # step 1: qc:
     adata.var_names_make_unique()
     adata.obs_names_make_unique()
@@ -121,6 +113,15 @@ def lazy(
             f"   batch_key: {qc_kwargs['batch_key']}\n"
         )
         adata = qc(adata, **qc_kwargs)
+        if "status_args" not in adata.uns.keys():
+            adata.uns["status_args"] = {}
+        adata.uns["status_args"]["qc"] = {
+            "mito_perc": qc_kwargs["tresh"]["mito_perc"],
+            "nUMIs": qc_kwargs["tresh"]["nUMIs"],
+            "detected_genes": qc_kwargs["tresh"]["detected_genes"],
+            "doublets_method": qc_kwargs["doublets_method"],
+            "batch_key": qc_kwargs["batch_key"],
+        }
     else:
         print("✅ QC step already finished, skipping it")
         print(
@@ -174,6 +175,14 @@ def lazy(
     ):
         print("❌ Scaled step didn't start, we will start it now")
         scale(adata)
+        if "status_args" not in adata.uns.keys():
+            adata.uns["status_args"] = {}
+        import inspect as _inspect
+        _scale_params = _inspect.signature(scale).parameters
+        adata.uns["status_args"]["scaled"] = {
+            "max_value": _scale_params["max_value"].default,
+            "layers_add": _scale_params["layers_add"].default,
+        }
     else:
         print("✅ Scaled step already finished, skipping it")
 
@@ -255,7 +264,7 @@ def lazy(
         print("✅ Batch Correction: `Harmony` step already finished, skipping it")
 
     try:
-        import torch  # noqa: F401  (ov.vi: omicverse's own scVI, no scvi-tools needed)
+        # import torch  # noqa: F401  (ov.vi: omicverse's own scVI, no scvi-tools needed)
 
         if ("X_scVI" not in adata.obsm.keys()) or ("scVI" in reforce_steps):
             print("❌ Batch Correction: `scVI` step didn't start, we will start it now")
@@ -291,33 +300,53 @@ def lazy(
 
     if ("bench_best_res" not in adata.uns.keys()) or ("eval_bench" in reforce_steps):
         print("❌ Best Bench Correction Eval step didn't start, we will start it now")
-        """
-        from scib_metrics.benchmark import Benchmarker
 
-        emb_keys=["X_harmony",'X_scVI']
-        bm = Benchmarker(
-            adata,
-            batch_key=sample_key,
-            label_key="phase",
-            embedding_obsm_keys=emb_keys,
-            pre_integrated_embedding_obsm_key="X_pca",
-            n_jobs=-1,
-        )
-        bm.benchmark()
-        bench_res = bm.get_results(min_max_scale=False)
-        adata.uns['bench_res']=bench_res.loc[emb_keys]
-        adata.uns['bench_best_res']=bench_res.loc[emb_keys,'Batch correction'].sort_values().index[-1]
-        for col in adata.uns['bench_res']:
-            adata.uns['bench_res'][col]=adata.uns['bench_res'][col].astype(float)
-        import matplotlib.pyplot as plt
-        bm.plot_results_table(min_max_scale=False,show=False)
-        """
+        try:
+            from scib_metrics.benchmark import Benchmarker
+        except ImportError:
+            print("❌ scib-metrics not found (needed by lazy benchmarking), skipping benchmark")
+            Benchmarker = None
+
+        if Benchmarker is not None:
+            # The official t_lazy tutorial labels cells with the clustering
+            # result (`leiden_clusters_L1`); use cluster IDs as label_key.
+            if "leiden_clusters_L1" not in adata.obs.columns:
+                leiden(adata, resolution=1, key_added="leiden_clusters_L1", random_state=0, backend='python')
+            label_key = "leiden_clusters_L1"
+            print(f"🔧 The label_key of benchmark is {label_key}")
+            emb_keys=[k for k in ["X_harmony",'X_scVI'] if k in adata.obsm.keys()]
+            bm = Benchmarker(
+                adata,
+                batch_key=sample_key,
+                label_key=label_key,
+                embedding_obsm_keys=emb_keys,
+                pre_integrated_embedding_obsm_key="X_pca",
+                n_jobs=-1,
+            )
+            bm.benchmark()
+            bench_res = bm.get_results(min_max_scale=False)
+            adata.uns['bench_res']=bench_res.loc[emb_keys]
+            adata.uns['bench_best_res']=bench_res.loc[emb_keys,'Batch correction'].sort_values().index[-1]
+            for col in adata.uns['bench_res']:
+                adata.uns['bench_res'][col]=adata.uns['bench_res'][col].astype(float)
+            bm.plot_results_table(min_max_scale=False,show=False)
+            if "status_args" not in adata.uns.keys():
+                adata.uns["status_args"] = {}
+            adata.uns["status_args"]["eval_bench"] = {
+                "label_key": label_key,
+                "batch_key": sample_key,
+                "embeddings": ",".join(emb_keys),
+            }
+
         if "X_scVI" in adata.obsm.keys():
             adata.uns["bench_best_res"] = "X_scVI"
         else:
             adata.uns["bench_best_res"] = "X_harmony"
         print(f"The Best Bench Correction Method is {adata.uns['bench_best_res']}")
         print("We can found it in `adata.uns['bench_best_res']`")
+        if "status" not in adata.uns.keys():
+            adata.uns["status"] = {}
+        adata.uns["status"]["eval_bench"] = "bench_res" in adata.uns.keys()
     else:
         print("✅ Best Bench Correction Eval step already finished, skipping it")
 
@@ -343,6 +372,7 @@ def lazy(
             else:
                 adata.obs["L1_Round0"] = adata.obs["L1_result_smooth"]
                 print(f"Automatic clustering using sccaf, Times: {idx}")
+                prev_n = len(np.unique(adata.obs["L1_result_smooth"].tolist()))
                 from . import SCCAF_optimize_all
 
                 SCCAF_optimize_all(
@@ -359,13 +389,38 @@ def lazy(
                 # 平滑聚类效果
                 print(f"Smoothing the effect of clustering, Times: {idx}")
                 adata.obs["L1_result_smooth"] = adata.obs["L1_result"].tolist()
+                cluster_n = len(np.unique(adata.obs["L1_result_smooth"].tolist()))
+                if cluster_n <= 3:
+                    print(f"⚠️ SCCAF clustering returned only {cluster_n} clusters (expected > 3), stopping early")
+                    break
+                if idx > 0 and cluster_n <= prev_n:
+                    print(f"⚠️ SCCAF clustering stopped at Times: {idx}: cluster count did not increase")
+                    break
 
         # 获取最佳聚类
-        adata.obs["best_clusters"] = adata.obs["L1_result_smooth"].copy()
         leiden(adata, resolution=1, key_added="leiden_clusters_L1", random_state=0, backend='python')
+        if len(np.unique(adata.obs["L1_result_smooth"].tolist())) > 3:
+            adata.obs["best_clusters"] = adata.obs["L1_result_smooth"].copy()
+        else:
+            print(
+                f"⚠️ SCCAF clustering produced only "
+                f"{len(np.unique(adata.obs['L1_result_smooth'].tolist()))} clusters (expected > 3), "
+                f"using `leiden_clusters_L1` as `best_clusters`"
+            )
+            adata.obs["best_clusters"] = adata.obs["leiden_clusters_L1"].copy()
         louvain(adata, resolution=1, key_added="louvain_clusters_L1")
         leiden(adata, resolution=0.5, key_added="leiden_clusters_L2", random_state=0, backend='python')
         louvain(adata, resolution=0.5, key_added="louvain_clusters_L2")
+        if "status" not in adata.uns.keys():
+            adata.uns["status"] = {}
+        if "status_args" not in adata.uns.keys():
+            adata.uns["status_args"] = {}
+        adata.uns["status"]["eval_clusters"] = True
+        adata.uns["status_args"]["eval_clusters"] = {
+            "use": method_test,
+            "classifier": "RF",
+            "min_acc": 0.95,
+        }
     else:
         print("✅ Best Clusters step already finished, skipping it")
 

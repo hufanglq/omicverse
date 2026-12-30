@@ -1,3 +1,6 @@
+
+# --- vendored copy metadata (added by omicverse vendor-sync) -------------
+__vendored_from__ = "github:changwn/scFEA@v1.1"
 # -*- coding: utf-8 -*-
 """
 scfea: single-cell Flux Estimation Analysis (vendored sub-package).

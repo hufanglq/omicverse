@@ -7,15 +7,11 @@ from torch import Tensor
 import torch.nn.functional as F
 from torch.nn import Parameter
 import torch.nn as nn
+from torch_sparse import SparseTensor, set_diag
 from torch_geometric.nn.dense.linear import Linear
 from torch_geometric.nn.conv import MessagePassing
 from torch_geometric.utils import remove_self_loops, add_self_loops, softmax
 
-try:
-    from torch_sparse import SparseTensor, set_diag
-except (ImportError, OSError):
-    SparseTensor = None
-    set_diag = None
 
 class GATConv(MessagePassing):
     r"""The graph attentional operator from the `"Graph Attention Networks"
@@ -68,7 +64,6 @@ class GATConv(MessagePassing):
                  negative_slope: float = 0.2, dropout: float = 0.0,
                  add_self_loops: bool = True, bias: bool = True,
                  prune_weight: float = 0.0, **kwargs):
-
         kwargs.setdefault('aggr', 'add')
         super(GATConv, self).__init__(node_dim=0, **kwargs)
 
@@ -137,8 +132,7 @@ class GATConv(MessagePassing):
                 attention weights for each edge. (default: :obj:`None`)
         """
         H, C = self.heads, self.out_channels
-    
-    
+
         # We first transform the input node features. If a tuple is passed, we
         # transform source and target node features via separate weights:
         if isinstance(x, Tensor):
@@ -168,12 +162,6 @@ class GATConv(MessagePassing):
         else:
             alpha = tied_attention
 
-        if not isinstance(edge_index, Tensor) and SparseTensor is None:
-            raise ImportError(
-                "SparseTensor STAligner inputs require `torch-sparse`; ordinary "
-                "edge_index Tensor inputs do not."
-            )
-
         if self.add_self_loops:
             if isinstance(edge_index, Tensor):
                 # We only want to add self-loops for nodes that appear both as
@@ -184,7 +172,7 @@ class GATConv(MessagePassing):
                 num_nodes = min(size) if size is not None else num_nodes
                 edge_index, _ = remove_self_loops(edge_index)
                 edge_index, _ = add_self_loops(edge_index, num_nodes=num_nodes)
-            elif SparseTensor is not None and isinstance(edge_index, SparseTensor):
+            elif isinstance(edge_index, SparseTensor):
                 edge_index = set_diag(edge_index)
 
         if self.prune_weight == 0:
@@ -209,7 +197,7 @@ class GATConv(MessagePassing):
         if isinstance(return_attention_weights, bool):
             if isinstance(edge_index, Tensor):
                 return out, (edge_index, alpha)
-            elif SparseTensor is not None and isinstance(edge_index, SparseTensor):
+            elif isinstance(edge_index, SparseTensor):
                 return out, edge_index.set_value(alpha, layout='coo')
         else:
             return out
@@ -232,35 +220,3 @@ class GATConv(MessagePassing):
         return '{}({}, {}, heads={})'.format(self.__class__.__name__,
                                              self.in_channels,
                                              self.out_channels, self.heads)
-
-
-def global_imports(modulename, members=None, asfunction=False):
-    """
-    Dynamically imports a module or specific members and adds them to the global namespace.
-
-    Parameters:
-    - modulename (str): The name of the module to import.
-    - members (list, optional): A list of specific members to import from the module.
-    - asfunction (bool, optional): If True, import the module or members as functions in the global namespace.
-
-    Example usage:
-    - Importing the entire module:
-      global_imports('module_name')
-
-    - Importing specific members:
-      global_imports('module_name', members=['member1', 'member2'])
-
-    - Importing as functions:
-      global_imports('module_name', asfunction=True)
-      global_imports('module_name', members=['member1', 'member2'], asfunction=True)
-    """
-    if members is None:
-        members = [modulename]  # Default to importing the entire module
-
-    imported_module = __import__(modulename, fromlist=members)
-
-    if asfunction:
-        for member in members:
-            globals()[member] = getattr(imported_module, member)
-    else:
-        globals()[modulename] = imported_module

@@ -5,28 +5,28 @@ scFoundation model implementation with simplified interface.
 import copy
 import json
 import os
-import time
+# import time
 import warnings
 from pathlib import Path
-from typing import Dict, Any, Optional, Union, List, Tuple
-from tqdm import tqdm
+from typing import Dict, Any, Optional, Union, Tuple
+# from tqdm import tqdm
 
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+# from sklearn.model_selection import train_test_split
+# from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 from anndata import AnnData
 from scipy.sparse import issparse
 
 try:
-    from .base import SCLLMBase, ModelConfig, TaskConfig
-    from .utils.output_utils import SCLLMOutput, ModelProgressManager, operation_start, operation_complete
+    from .base import SCLLMBase, ModelConfig
+    from .utils.output_utils import SCLLMOutput, operation_start, operation_complete
 except ImportError:
-    from base import SCLLMBase, ModelConfig, TaskConfig
-    from utils.output_utils import SCLLMOutput, ModelProgressManager, operation_start, operation_complete
+    from base import SCLLMBase, ModelConfig
+    from utils.output_utils import SCLLMOutput, operation_start, operation_complete
 
 # Import scFoundation components with error handling
 try:

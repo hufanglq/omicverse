@@ -8,20 +8,12 @@ from pathlib import Path, PurePath
 from typing import BinaryIO, Literal
 import pandas as pd
 from matplotlib.image import imread
-from typing import Tuple, Optional, Literal, Dict
-import numpy as np
-from scipy import sparse
-
-
-
-import math
 
 #actual bin2cell dependencies start here
 #the ones above are for read_visium()
-#from stardist.plot import render_label
 from copy import deepcopy
-
-
+import skimage.segmentation
+import tifffile as tf
 import seaborn as sns
 import matplotlib.pyplot as plt
 import matplotlib
@@ -29,17 +21,18 @@ import scipy.spatial
 import scipy.sparse
 import scipy.stats
 import anndata as ad
+import skimage
 import scanpy as sc
 import numpy as np
 import os
 
 from PIL import Image
 #setting needed so PIL can load the large TIFFs
-#Image.MAX_IMAGE_PIXELS = None
+Image.MAX_IMAGE_PIXELS = None
 
 #setting needed so cv2 can load the large TIFFs
-#os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(2**40)
-
+os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(2**40)
+import cv2
 
 #NOTE ON DIMENSIONS WITHIN ANNDATA AND BEYOND
 #.obs["array_row"] matches .obsm["spatial"][:,1] matches np.array image [:,0]
@@ -51,68 +44,35 @@ from PIL import Image
 #of note, cv2 treats [:,1] as dim 0 and [:,0] as dim 1, despite working on np.arrays
 #also cv2 works with channels in a BGR order, while everything else is RGB
 
-
-
-def render_label(labels, img=None):
-    """替代 stardist.plot.render_label"""
-    from skimage.color import label2rgb
-    return label2rgb(labels, image=img, bg_label=0, alpha=0.3)
-
-
-import numpy as np
-
-def load_image(image_path, gray=False, dtype=np.uint8, backend="opencv"):
-    """
+def load_image(image_path, gray=False, dtype=np.uint8):
+    '''
     Efficiently load an external image and return it as an RGB numpy array.
     
-    Parameters
-    ----------
-    image_path : str
+    Input
+    -----
+    image_path : ``filepath``
         Path to image to be loaded.
-    gray : bool, optional (default: False)
-        Whether to return grayscale image.
-    dtype : numpy.dtype, optional (default: np.uint8)
+    gray : ``bool``, optional (default: ``False``)
+        Whether to turn image to grayscale before returning
+    dtype : ``numpy.dtype``, optional (default: ``numpy.uint8``)
         Data type of the numpy array output.
-    backend : {"opencv", "pil", "tifffile"}, optional (default: "opencv")
-        Which library to use for reading. "opencv" is fastest, but may fail on huge images.
-    
-    Returns
-    -------
-    np.ndarray
-        The loaded image.
-    """
-    img = None
+    '''
+    from pathlib import Path
 
-    if backend == "opencv":
-        import cv2
-        #解除 OpenCV 的最大像素限制
-        cv2.setConfigOption("OPENCV_IO_MAX_IMAGE_PIXELS", str(2**63 - 1))
-        img = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
-        if img is None:
-            raise IOError(f"OpenCV failed to load image: {image_path}")
-        # 默认 BGR → RGB
-        if len(img.shape) == 3 and img.shape[2] >= 3:
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        if gray:
-            img = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-
-    elif backend == "pil":
-        from PIL import Image
-        img = Image.open(image_path)
-        img = img.convert("L" if gray else "RGB")
-        img = np.array(img, dtype=dtype)
-
-    elif backend == "tifffile":
-        import tifffile
-        img = tifffile.imread(image_path)
-        if gray and img.ndim == 3:
-            img = img.mean(axis=-1).astype(dtype)
-
+    if Path(image_path).suffix.lower() in (".tif", ".tiff"):
+        import tifffile as tifi
+        img = tifi.imread(image_path)
     else:
-        raise ValueError(f"Unsupported backend: {backend}")
+        img = cv2.imread(image_path)
 
+    #loaded as BGR by default, turn to the expected RGB
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    #optionally turn to greyscale
+    if gray:
+        img = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    #copy=False means that there's no extra copy made if the dtype already matches
+    #which it will for np.uint8
     return img.astype(dtype, copy=False)
-
 
 def normalize(img):
     '''
@@ -129,266 +89,84 @@ def normalize(img):
     ma = np.percentile(img,99.8)
     return ((img - mi) / ( ma - mi + eps ))
 
+def stardist(image_path, labels_npz_path, stardist_model="2D_versatile_he", block_size=4096, min_overlap=128, context=128, model=None, model_axes=None, **kwargs):
+    '''
+    Segment an image with StarDist. Supports both the fluorescence and 
+    H&E models. The identified object labels will be converted to a 
+    sparse matrix and written to drive in ``.npz``.
+    
+    Input
+    -----
+    image_path : ``filepath``
+        Path to image to be segmented.
+    labels_npz_path : ``filepath``
+        Path to write object labels output. Can be easily loaded via 
+        ``scipy.sparse.load_npz()``.
+    stardist_model : ``str``, optional (default: ``"2D_versatile_he"``)
+        Use ``"2D_versatile_he"`` for segmenting H&E images or 
+        ``"2D_versatile_fluo"`` for segmenting single-channel 
+        images (GEX-derived or IF)
+    block_size : ``int``, optional (default: 4096)
+        StarDist ``predict_instances_big()`` input. Length of square edge 
+        of the image to process as a single tile. 
+    min_overlap : ``int``, optional (default: 128)
+        StarDist ``predict_instances_big()`` input. Minimum overlap between 
+        adjacent tiles, in each dimension.
+    context : ``int``, optional (default: 128)
+        StarDist ``predict_instances_big()`` input. Amount of image context 
+        on all sides of a block, which is discarded.
+    model : ``StarDist2D`` or ``None``, optional (default: ``None``)
+        A custom loaded ``StarDist2D`` to use for the segmentation. Will 
+        ignore ``stardist_model`` if provided.
+    model_axes : ``str`` or ``None``, optional (default: ``None``)
+        If using a custom model, specify its axes, matching information from 
+        the input image. For context, for ``"2D_versatile_he"`` the axes are 
+        YXC, for ``"2D_versatile_fluo"`` the axes are YX.
+    kwargs
+        Any additional arguments to pass to StarDist. Practically most likely 
+        to be ``prob_thresh`` for controlling the stringency of calling 
+        objects.
+    '''
+    #avoid global stardist import
+    from stardist.models import StarDist2D
+    #sanity check our possible custom model input before we proceed
+    if model is not None and model_axes is None:
+        raise ValueError("``model_axes`` needs to be set if passing ``model``")
+    #load and percentile normalize image, following stardist demo protocol
+    #turn it to np.float16 pre normalisation to keep RAM footprint minimal
+    img = load_image(image_path, gray=(stardist_model=="2D_versatile_fluo"), dtype=np.float16)
+    img = normalize(img)
+    #use pretrained stardist model if one hasn't been provided
+    if model is None:
+        model = StarDist2D.from_pretrained(stardist_model)
+        #will need to specify axes shortly, which are model dependent
+        if stardist_model == "2D_versatile_he":
+            #3D image, got the axes YXC from the H&E model config.json
+            model_axes = "YXC"
+        elif stardist_model == "2D_versatile_fluo":
+            #2D image, got the axes YX from logic and trying and it working
+            model_axes = "YX"
+    #print out prob_thresh/nms_thresh overrides if present in kwargs
+    if "prob_thresh" in kwargs:
+        print("Overriding with prob_thresh="+str(kwargs["prob_thresh"]))
+    if "nms_thresh" in kwargs:
+        print("Overriding with nms_thresh="+str(kwargs["nms_thresh"]))
+    #run predict_instances_big() to perform automated tiling of the input
+    #this is less parameterised than predict_instances, needed to pass axes too
+    #pass any other **kwargs to the thing, passing them on internally
+    #in practice this is going to be prob_thresh
+    labels, _ = model.predict_instances_big(img, axes=model_axes, 
+                                            block_size=block_size, 
+                                            min_overlap=min_overlap, 
+                                            context=context, 
+                                            **kwargs
+                                           )
+    #store resulting labels as sparse matrix NPZ - super efficient space wise
+    labels_sparse = scipy.sparse.csr_matrix(labels)
+    scipy.sparse.save_npz(labels_npz_path, labels_sparse)
+    print("Found "+str(len(np.unique(labels_sparse.data)))+" objects")
 
-def cellseg(
-    image_path: str,
-    labels_npz_path: str,
-    stardist_model: str = "2D_versatile_he",
-    block_size: int = 2048,
-    min_overlap: int = 256,
-    context: int = 64,
-    gpu: bool = False,
-    diameter: Optional[float] = None,
-    mask_threshold: Optional[float] = None,   # maps from prob_thresh if provided
-    flow_threshold: Optional[float] = None,
-    iou_merge_threshold: float = 0.5,
-    build_sparse_directly: bool = True,
-    show_progress: bool = True,
-    progress_desc: Optional[str] = None,
-    backend: str = "cellpose",
-    bbox_threshold: float = 0.4,
-    **kwargs,
-):
-    """
-    Tiled cell segmentation of a bin2cell image with any ``ov.space.seg`` backend.
-    Writes a SciPy sparse CSR label matrix to labels_npz_path.
-
-    Tiles are stitched by centroid ownership (see ``ov.space.seg.segment_tiled``),
-    so a cell crossing a tile seam keeps one label.
-
-    Parameters
-    ----------
-    image_path : str
-        Path to the input image.
-    labels_npz_path : str
-        Output path for the sparse label matrix (.npz).
-    stardist_model : str
-        Image hint: '2D_versatile_he' (H&E) or '2D_versatile_fluo' (expression
-        or fluorescence image). It is the model for ``backend='stardist'``;
-        for Cellpose < 4 it selects 'cyto' / 'nuclei'.
-    block_size, min_overlap, context : int
-        Tile size; the margin segmented around each tile is
-        ``max(context, min_overlap // 2)``.
-    gpu : bool
-        Whether to use GPU.
-    backend : str
-        'cellpose' (default), 'stardist', 'watershed', 'sam', 'sam2',
-        'micro_sam' or 'cellsam'.
-    bbox_threshold : float
-        CellSAM bounding box confidence threshold. Default 0.4.
-    show_progress : bool
-        Display progress bar.
-    **kwargs
-        Additional arguments forwarded to the backend
-        (see ``ov.space.seg.segment``); ``iou_merge_threshold`` and
-        ``build_sparse_directly`` are accepted for compatibility and unused.
-    """
-    if backend == "cellsam":
-        return _cellseg_cellsam(
-            image_path, labels_npz_path,
-            block_size=block_size, min_overlap=min_overlap, context=context,
-            gpu=gpu, iou_merge_threshold=iou_merge_threshold,
-            show_progress=show_progress, progress_desc=progress_desc,
-            bbox_threshold=bbox_threshold, **kwargs,
-        )
-
-    from ...space.seg import segment
-
-    # an H&E hint on a single-channel image still segments, as before
-    image_type = "fluorescence" if stardist_model == "2D_versatile_fluo" else "auto"
-    method_kwargs = dict(kwargs)
-    if backend == "cellpose":
-        # StarDist-style threshold names used by the Visium HD wrappers
-        prob = method_kwargs.pop("prob_thresh", None)
-        method_kwargs.pop("nms_thresh", None)
-        if mask_threshold is None:
-            mask_threshold = prob
-        if mask_threshold is not None:
-            method_kwargs["cellprob_threshold"] = mask_threshold
-        if flow_threshold is not None:
-            method_kwargs["flow_threshold"] = flow_threshold
-        if "model" not in method_kwargs:
-            from importlib.metadata import version
-            try:
-                major = int(version("cellpose").split(".")[0])
-            except Exception:
-                major = 4
-            if major < 4:  # keep the models this path always used before Cellpose-SAM
-                method_kwargs["model"] = "nuclei" if image_type == "fluorescence" else "cyto"
-    elif backend == "stardist":
-        method_kwargs.setdefault("model", stardist_model)
-
-    labels_csr = segment(
-        image_path, method=backend, image_type=image_type, diameter=diameter, gpu=gpu,
-        tile_size=block_size, context=max(context, min_overlap // 2), sparse=True,
-        show_progress=show_progress, **method_kwargs,
-    )
-    sparse.save_npz(labels_npz_path, labels_csr)
-
-
-def _cellseg_cellsam(
-    image_path: str,
-    labels_npz_path: str,
-    block_size: int = 1024,
-    min_overlap: int = 128,
-    context: int = 64,
-    gpu: bool = False,
-    iou_merge_threshold: float = 0.5,
-    show_progress: bool = True,
-    progress_desc: Optional[str] = None,
-    bbox_threshold: float = 0.4,
-    cellsam_model: str = "cellsam_general",
-    **kwargs,
-):
-    """CellSAM backend for tiled cell segmentation.
-
-    Uses the CellSAM foundation model (vanvalenlab) with non-overlapping
-    tiling to keep memory usage low. Each tile is segmented independently
-    and labels are assigned sequentially.
-
-    Requires ``pip install git+https://github.com/vanvalenlab/cellSAM.git``
-    and the ``DEEPCELL_ACCESS_TOKEN`` environment variable for model download.
-    """
-    try:
-        from cellSAM import get_model, segment_cellular_image
-    except ImportError:
-        raise ImportError(
-            "CellSAM is not installed. Install with:\n"
-            "  pip install git+https://github.com/vanvalenlab/cellSAM.git\n"
-            "Also set DEEPCELL_ACCESS_TOKEN environment variable."
-        )
-
-    device = "cuda" if gpu else "cpu"
-
-    # Read image dimensions without loading full array
-    import tifffile
-    with tifffile.TiffFile(image_path) as tif:
-        page = tif.pages[0]
-        H, W = page.shape[:2]
-        n_channels = page.shape[2] if page.ndim > 2 else 1
-
-    # Load CellSAM model
-    print(f"Loading CellSAM model ({cellsam_model})...", flush=True)
-    model = get_model(model=cellsam_model)
-    print(f"CellSAM model loaded. Image: {H}x{W}", flush=True)
-
-    # Non-overlapping tiling. Read tiles lazily to keep memory bounded.
-    import tempfile, os as _os
-
-    stride = block_size
-    y_starts = list(range(0, H, stride))
-    x_starts = list(range(0, W, stride))
-    total_tiles = len(y_starts) * len(x_starts)
-
-    # Write partial results to temp files every N tiles to bound memory
-    flush_every = max(1, min(50, total_tiles // 10))
-    tmp_dir = tempfile.mkdtemp(prefix="cellsam_")
-    part_files = []
-    buf_rows, buf_cols, buf_vals = [], [], []
-    next_label = 1
-    buf_pixels = 0
-
-    pbar = None
-    tiles_done = 0
-    if show_progress:
-        try:
-            from tqdm import tqdm
-            pbar = tqdm(total=total_tiles, desc=progress_desc or "bin2cell.cellsam", unit="tile")
-        except Exception:
-            pass
-
-    def _flush_buf():
-        nonlocal buf_rows, buf_cols, buf_vals, buf_pixels
-        if not buf_rows:
-            return
-        r = np.concatenate(buf_rows)
-        c = np.concatenate(buf_cols)
-        v = np.concatenate(buf_vals)
-        part_path = _os.path.join(tmp_dir, f"part_{len(part_files)}.npz")
-        np.savez_compressed(part_path, r=r, c=c, v=v)
-        part_files.append(part_path)
-        buf_rows.clear(); buf_cols.clear(); buf_vals.clear()
-        buf_pixels = 0
-
-    # Lazy tile reader via zarr (avoids loading full image into memory)
-    _tif = tifffile.TiffFile(image_path)
-    _store = _tif.pages[0].aszarr()
-    import zarr as _zarr
-    _img_z = _zarr.open(_store, mode='r')
-
-    for ys in y_starts:
-        for xs in x_starts:
-            y1 = min(ys + block_size, H)
-            x1 = min(xs + block_size, W)
-            if _img_z.ndim == 2:
-                tile_gray = np.array(_img_z[ys:y1, xs:x1])
-                tile = np.stack([tile_gray] * 3, axis=-1)
-            elif _img_z.shape[-1] >= 3:
-                tile = np.array(_img_z[ys:y1, xs:x1, :3])
-            else:
-                tile = np.array(_img_z[ys:y1, xs:x1])
-
-            try:
-                result = segment_cellular_image(
-                    tile, model, device=device,
-                    bbox_threshold=bbox_threshold,
-                    **{k: v for k, v in kwargs.items()
-                       if k in ('normalize', 'postprocess', 'remove_boundaries', 'fast')},
-                )
-                masks = result[0] if result[0] is not None else None
-            except Exception:
-                masks = None
-
-            if masks is not None and masks.max() > 0:
-                # Vectorised relabel: shift all labels at once
-                n_cells = masks.max()
-                nz = masks > 0
-                ry, rx = np.where(nz)
-                shifted = masks[nz] + (next_label - 1)
-                buf_rows.append((ry + ys).astype(np.int32))
-                buf_cols.append((rx + xs).astype(np.int32))
-                buf_vals.append(shifted.astype(np.int32))
-                buf_pixels += len(ry)
-                next_label += n_cells
-
-            tiles_done += 1
-            if pbar is not None:
-                pbar.update(1)
-            elif show_progress and tiles_done % max(1, total_tiles // 20) == 0:
-                print(f"[bin2cell.cellsam] {tiles_done}/{total_tiles} tiles", flush=True)
-
-            # Flush to disk when buffer gets large (~50M pixels)
-            if buf_pixels > 50_000_000:
-                _flush_buf()
-
-    if pbar is not None:
-        pbar.close()
-
-    # Final flush
-    _flush_buf()
-
-    # Merge all parts into a single CSR matrix
-    all_r, all_c, all_v = [], [], []
-    for pf in part_files:
-        d = np.load(pf)
-        all_r.append(d['r']); all_c.append(d['c']); all_v.append(d['v'])
-        _os.remove(pf)
-    _os.rmdir(tmp_dir)
-
-    if all_r:
-        rows = np.concatenate(all_r)
-        cols = np.concatenate(all_c)
-        vals = np.concatenate(all_v)
-        labels_csr = sparse.csr_matrix((vals, (rows, cols)), shape=(H, W), dtype=np.int32)
-    else:
-        labels_csr = sparse.csr_matrix((H, W), dtype=np.int32)
-
-    _tif.close()
-    print(f"CellSAM segmentation complete: {next_label - 1} cells", flush=True)
-    sparse.save_npz(labels_npz_path, labels_csr)
-
-
-def view_cellseg_labels(image_path, labels_npz_path, crop, **kwargs):
+def view_stardist_labels(image_path, labels_npz_path, crop, **kwargs):
     '''
     Use StarDist's label rendering to view segmentation results in a crop 
     of the input image.
@@ -408,14 +186,9 @@ def view_cellseg_labels(image_path, labels_npz_path, crop, **kwargs):
         Any additional arguments to pass to StarDist's ``render_labels()``. 
         Practically most likely to be ``normalize_img``.
     '''
+    #avoid global stardist import
+    from stardist.plot import render_label
     #PIL is better at handling crops memory efficiently than cv2
-    import cv2
-    # allow very large images without triggering decompression bomb errors
-    try:
-        from PIL import Image as _PILImage
-        _PILImage.MAX_IMAGE_PIXELS = None
-    except Exception:
-        pass
     img = Image.open(image_path)
     img = img.crop(crop)
     #stardist likes images on a 0-1 scale
@@ -479,8 +252,6 @@ def view_labels(image_path, labels_npz_path,
         Border colour in RGB.
     '''
     #load the sparse labels
-    import skimage.segmentation
-    import skimage
     labels_sparse = scipy.sparse.load_npz(labels_npz_path)
     #determine memory efficient dtype to load the image as
     #if we'll be normalising, we want np.float16 for optimal RAM footprint
@@ -494,11 +265,6 @@ def view_labels(image_path, labels_npz_path,
         img = load_image(image_path, dtype=dtype)
     else:
         #PIL is better at handling crops memory efficiently than cv2
-        try:
-            from PIL import Image as _PILImage
-            _PILImage.MAX_IMAGE_PIXELS = None
-        except Exception:
-            pass
         img = Image.open(image_path)
         #ensure that it's in RGB (otherwise there's a single channel for greyscale)
         img = np.array(img.crop(crop).convert('RGB'), dtype=dtype)
@@ -732,8 +498,6 @@ def view_cell_labels(image_path, labels_npz_path, cdata,
         to use for integers/floats.
     '''
     #load the sparse labels
-    import skimage.segmentation
-    import skimage
     labels_sparse = scipy.sparse.load_npz(labels_npz_path)
     #determine memory efficient dtype to load the image as
     #if we'll be normalising, we want np.float16 for optimal RAM footprint
@@ -911,7 +675,6 @@ def read_visium(
     :attr:`~anndata.AnnData.obsm`\\ `['spatial']`
         Spatial spot coordinates, usable as `basis` by :func:`~scanpy.pl.embedding`.
     """
-    
     path = Path(path)
     #if not provided, assume the hires/lowres images are in the same folder as everything
     #except in the spatial subdirectory
@@ -1036,7 +799,7 @@ def destripe_counts(adata, counts_key="n_counts", adjusted_counts_key="n_counts_
     sc._utils.view_to_actual(adata)
     #adjust the count matrix to have n_counts_adjusted sum per bin (row)
     #premultiplying by a diagonal matrix multiplies each row by a value: https://solitaryroad.com/c108.html
-    bin_scaling = scipy.sparse.diags(adata.obs[adjusted_counts_key]/adata.obs[counts_key])
+    bin_scaling = scipy.sparse.diags(adata.obs[adjusted_counts_key].values/adata.obs[counts_key].values)
     adata.X = bin_scaling.dot(adata.X)
 
 def destripe(adata, quantile=0.99, counts_key="n_counts", factor_key="destripe_factor", adjusted_counts_key="n_counts_adjusted", adjust_counts=True):
@@ -1065,9 +828,6 @@ def destripe(adata, quantile=0.99, counts_key="n_counts", factor_key="destripe_f
         Whether to use the computed adjusted count total to adjust the counts in 
         ``adata.X``.
     '''
-    # Ensure counts_key exists in obs (compute from X if missing)
-    if counts_key not in adata.obs.columns:
-        adata.obs[counts_key] = np.asarray(adata.X.sum(axis=1)).flatten()
     #apply destriping via sequential quantile scaling
     #get specified quantile per row
     quant = adata.obs.groupby("array_row")[counts_key].quantile(quantile)
@@ -1160,8 +920,6 @@ def grid_image(adata, val, log1p=False, mpp=2, sigma=None, save_path=None):
         StarDist use). If not provided, will return image.
     '''
     #pull out the values for the image. start by checking .obs
-    import skimage
-    import cv2
     if val in adata.obs.columns:
         vals = adata.obs[val].values.copy()
     elif val in adata.var_names:
@@ -1373,10 +1131,7 @@ def get_crop(adata, basis="spatial", spatial_key="spatial", mpp=None, buffer=0):
             np.max(coords[:,0])+buffer
            )
 
-def scaled_he_image(adata, mpp=1, crop=True, buffer=150, 
-                    spatial_cropped_key=None, store=True, 
-                    img_key=None, save_path=None,
-                    backend='tifffile'):
+def scaled_he_image(adata, mpp=1, crop=True, buffer=150, spatial_cropped_key=None, store=True, img_key=None, save_path=None):
     '''
     Create a custom microns per pixel render of the full scale H&E image for 
     visualisation and downstream application. Store resulting image and its 
@@ -1413,11 +1168,9 @@ def scaled_he_image(adata, mpp=1, crop=True, buffer=150,
         StarDist use).
     '''
     #identify name of spatial key for subsequent access of fields
-    import cv2
     library = list(adata.uns['spatial'].keys())[0]
     #retrieve specified source image path and load it
-    img = load_image(adata.uns['spatial'][library]['metadata']['source_image_path'],
-                     backend=backend)
+    img = load_image(adata.uns['spatial'][library]['metadata']['source_image_path'])
     #assess that the image dimensions match what they're supposed to be
     #if not, inform the user what image they should retrieve and use
     actual_vs_inferred_image_shape(adata, img)
@@ -1499,8 +1252,6 @@ def scaled_if_image(adata, channel, mpp=1, crop=True, buffer=150, spatial_croppe
         StarDist use).
     '''
     #identify name of spatial key for subsequent access of fields
-    import cv2
-    import tifffile as tf
     library = list(adata.uns['spatial'].keys())[0]
     #pull out specified channel from IF tiff via tifffile
     #pretype to float32 for space while working with plots (float16 does not)
@@ -1606,12 +1357,7 @@ def insert_labels(adata, labels_npz_path, basis="spatial", spatial_key="spatial"
            )
     #pull out the cell labels for the coordinates, can just index the sparse matrix with them
     #insert into bin object, need to turn it into a 1d numpy array from a 1d numpy matrix first
-    label_vals = labels_sparse[coords[mask,0], coords[mask,1]]
-    if scipy.sparse.issparse(label_vals):
-        label_vals = np.asarray(label_vals.todense()).flatten()
-    else:
-        label_vals = np.asarray(label_vals).flatten()
-    adata.obs.loc[mask, labels_key] = label_vals
+    adata.obs.loc[mask, labels_key] = np.asarray(labels_sparse[coords[mask,0], coords[mask,1]]).flatten()
 
 def expand_labels(adata, labels_key="labels", expanded_labels_key="labels_expanded", algorithm="max_bin_distance", max_bin_distance=2, volume_ratio=4, k=4, subset_pca=True):
     '''
@@ -1795,31 +1541,7 @@ def salvage_secondary_labels(adata, primary_label="labels_he_expanded", secondar
     #notify of how much was salvaged
     print("Salvaged "+str(len(secondary_to_take))+" secondary labels")
 
-def _copy_spatial_uns_light(spatial_uns):
-    """
-    Copy the spatial container without deep-copying large image arrays.
-
-    We only mutate ``scalefactors['spot_diameter_fullres']`` in ``bin_to_cell``,
-    so a shallow library-level copy plus a dedicated scalefactor dict copy is enough.
-    """
-    if not isinstance(spatial_uns, dict):
-        return deepcopy(spatial_uns)
-
-    copied = {}
-    for lib_key, lib_value in spatial_uns.items():
-        if isinstance(lib_value, dict):
-            lib_copy = dict(lib_value)
-            scalefactors = lib_value.get("scalefactors")
-            if isinstance(scalefactors, dict):
-                lib_copy["scalefactors"] = dict(scalefactors)
-            copied[lib_key] = lib_copy
-        else:
-            copied[lib_key] = lib_value
-    return copied
-
-
-def bin_to_cell(adata, labels_key="labels_expanded", 
-                spatial_keys=["spatial"], diameter_scale_factor=None, show_progress=False):
+def bin_to_cell(adata, labels_key="labels_expanded", spatial_keys=["spatial"], diameter_scale_factor=None):
     '''
     Collapse all bins for a given nonzero ``labels_key`` into a single cell. 
     Gene expression added up, array coordinates and ``spatial_keys`` averaged out. 
@@ -1844,320 +1566,60 @@ def bin_to_cell(adata, labels_key="labels_expanded",
         The object's ``"spot_diameter_fullres"`` will be multiplied by this much to reflect 
         the change in unit per observation. If ``None``, will default to the square root of 
         the mean of the per-cell bin counts.
-    show_progress : ``bool``, optional (default: ``False``)
-        Whether to display a lightweight progress bar for major aggregation stages.
     '''
-    pbar = None
-    if show_progress:
-        try:
-            from tqdm.auto import tqdm
-
-            pbar = tqdm(total=7, desc="bin_to_cell", leave=False)
-        except Exception:
-            pbar = None
-
-    def _tick():
-        if pbar is not None:
-            pbar.update(1)
-
-    try:
-        # Fast path: avoid pandas.get_dummies for large tables.
-        label_series = adata.obs[labels_key]
-        if pd.api.types.is_numeric_dtype(label_series.dtype):
-            labels_all = np.asarray(label_series.to_numpy(), dtype=np.float64)
-            labels_all = np.nan_to_num(labels_all, nan=0.0).astype(np.int64, copy=False)
-        else:
-            labels_all = pd.to_numeric(label_series, errors="coerce").fillna(0).astype(np.int64).to_numpy()
-        valid_idx = np.flatnonzero(labels_all != 0)
-        if valid_idx.size == 0:
-            raise ValueError(f"No non-zero labels found in `adata.obs['{labels_key}']`.")
-        _tick()
-
-        labels = labels_all[valid_idx]
-        unique_labels, inverse = np.unique(labels, return_inverse=True)  # sorted ascending, stable naming
-        n_cells = unique_labels.shape[0]
-        n_bins = labels.shape[0]
-        rows = inverse.astype(np.int64, copy=False)
-        _tick()
-
-        # Build sparse cell_to_bin directly: rows=cells, cols=valid bins
-        cols = np.arange(n_bins, dtype=np.int64)
-        data = np.ones(n_bins, dtype=np.int8)
-        cell_to_bin = scipy.sparse.csr_matrix((data, (rows, cols)), shape=(n_cells, n_bins))
-        _tick()
-
-        # Aggregate expression: cell-bin * bin-gene -> cell-gene
-        X_bins = adata.X[valid_idx]
-        if scipy.sparse.issparse(X_bins):
-            X_bins = X_bins.tocsr()
-        X = cell_to_bin.dot(X_bins)
-        if scipy.sparse.issparse(X):
-            X = X.tocsr()
-        _tick()
-
-        # Format cell IDs to match SpaceRanger v4 convention: cellid_XXXXXXXXX-1
-        cell_names = [f"cellid_{int(lbl):09d}-1" for lbl in unique_labels]
-        cell_adata = ad.AnnData(X, var=adata.var)
-        cell_adata.obs_names = cell_names
-        cell_adata.obs["object_id"] = unique_labels.astype(np.int64)
-
-        # Avoid deep-copying large image arrays in uns['spatial'].
-        cell_adata.uns["spatial"] = _copy_spatial_uns_light(adata.uns["spatial"])
-
-        # Per-cell bin counts and weighted coordinate means
-        bin_count = np.bincount(rows, minlength=n_cells).astype(np.int64, copy=False)
-        cell_adata.obs["bin_count"] = bin_count
-        inv_bin_count = np.divide(
-            1.0,
-            bin_count.astype(np.float64),
-            out=np.zeros_like(bin_count, dtype=np.float64),
-            where=bin_count > 0,
-        )
-        _tick()
-
-        arr_row = np.asarray(adata.obs["array_row"].to_numpy())[valid_idx]
-        arr_col = np.asarray(adata.obs["array_col"].to_numpy())[valid_idx]
-        cell_adata.obs["array_row"] = np.bincount(rows, weights=arr_row, minlength=n_cells) * inv_bin_count
-        cell_adata.obs["array_col"] = np.bincount(rows, weights=arr_col, minlength=n_cells) * inv_bin_count
-
-        # Generate averaged spatial coordinate systems
-        if type(spatial_keys) is not list:
-            spatial_keys = [spatial_keys]
-        for spatial_key in spatial_keys:
-            coords = np.asarray(adata.obsm[spatial_key])[valid_idx]
-            summed = np.zeros((n_cells, coords.shape[1]), dtype=np.float64)
-            np.add.at(summed, rows, coords)
-            cell_adata.obsm[spatial_key] = summed * inv_bin_count[:, None]
-        _tick()
-
-        # Rescale rendered diameter
-        if diameter_scale_factor is None:
-            diameter_scale_factor = np.sqrt(np.mean(bin_count))
-        library = list(adata.uns["spatial"].keys())[0]
-        cell_adata.uns["spatial"][library]["scalefactors"]["spot_diameter_fullres"] *= diameter_scale_factor
-
-        # Propagate *_source mapping per object label
-        source_key = labels_key + "_source"
-        if source_key in adata.obs.columns:
-            source_vals = adata.obs[source_key].astype(str).to_numpy()[valid_idx]
-            _, first_indices = np.unique(rows, return_index=True)
-            cell_adata.obs[source_key] = source_vals[first_indices]
-        _tick()
-    finally:
-        if pbar is not None:
-            pbar.close()
-    
+    #a label of 0 means there's nothing there, ditch those bins from this operation
+    adata = adata[adata.obs[labels_key]!=0]
+    #use the newly inserted labels to make pandas dummies, as sparse because the data is huge
+    cell_to_bin = pd.get_dummies(adata.obs[labels_key], sparse=True)
+    #take a quick detour to save the cell labels as they appear in the dummies
+    #they're likely to be integers, make them strings to avoid complications in the downstream AnnData
+    cell_names = [str(i) for i in cell_to_bin.columns]
+    #then pull out the actual internal sparse matrix (.sparse) as a scipy COO one, turn to CSR
+    #this has bins as rows, transpose so cells are as rows (and CSR becomes CSC for .dot())
+    cell_to_bin = cell_to_bin.sparse.to_coo().tocsr().T
+    #can now generate the cell expression matrix by adding up the bins (via matrix multiplication)
+    #cell-bin * bin-gene = cell-gene
+    #(turn it to CSR at the end as somehow it comes out CSC)
+    X = cell_to_bin.dot(adata.X).tocsr()
+    #create object, stash stuff
+    cell_adata = ad.AnnData(X, var = adata.var)
+    cell_adata.obs_names = cell_names
+    #turn the cell names back to int and stash that as metadata too
+    cell_adata.obs['object_id'] = [int(i) for i in cell_names]
+    #need to bust out deepcopy here as otherwise altering the spot diameter gets back-propagated
+    cell_adata.uns['spatial'] = deepcopy(adata.uns['spatial'])
+    #getting the centroids (means of bin coords) involves computing a mean of each cell_to_bin row
+    #premultiplying by a diagonal matrix multiplies each row by a value: https://solitaryroad.com/c108.html
+    #use that to divide each row by it sum (.sum(axis=1)), then matrix multiply the result by bin coords
+    #stash the sum into a separate variable for subsequent object storage
+    #cell-cell * cell-bin * bin-coord = cell-coord
+    bin_count = np.asarray(cell_to_bin.sum(axis=1)).flatten()
+    row_means = scipy.sparse.diags(1/bin_count)
+    cell_adata.obs['bin_count'] = bin_count
+    #take the thing out for a spin with array coordinates
+    cell_adata.obs["array_row"] = row_means.dot(cell_to_bin).dot(adata.obs["array_row"].values)
+    cell_adata.obs["array_col"] = row_means.dot(cell_to_bin).dot(adata.obs["array_col"].values)
+    #generate the various spatial coordinate systems
+    #just in case a single is passed as a string
+    if type(spatial_keys) is not list:
+        spatial_keys = [spatial_keys]
+    for spatial_key in spatial_keys:
+        cell_adata.obsm[spatial_key] = row_means.dot(cell_to_bin).dot(adata.obsm[spatial_key])
+    #of note, the default scale factor bin diameter at 2um resolution stops rendering sensibly in plots
+    #by default estimate it as the sqrt of the bin count mean
+    if diameter_scale_factor is None:
+        diameter_scale_factor = np.sqrt(np.mean(bin_count))
+    #bump it up to something a bit more sensible
+    library = list(adata.uns['spatial'].keys())[0]
+    cell_adata.uns['spatial'][library]['scalefactors']['spot_diameter_fullres'] *= diameter_scale_factor
+    #if we can find a source column, transfer that
+    if labels_key+"_source" in adata.obs.columns:
+        #hell of a one liner. the premise is to turn two columns of obs into a translation dictionary
+        #so pull them out, keep unique rows, turn everything to string (as labels are strings in cells)
+        #then set the index to be the label names, turn the thing to dict
+        #pd.DataFrame -> dict makes one entry per column (even if we just have the one column here)
+        #so pull out our column's entry and we have what we're after
+        mapping = adata.obs[[labels_key,labels_key+"_source"]].drop_duplicates().astype(str).set_index(labels_key).to_dict()[labels_key+"_source"]
+        #translate the labels from the cell object
+        cell_adata.obs[labels_key+"_source"] = [mapping[i] for i in cell_adata.obs_names]
     return cell_adata
-
-
-def _add_segmentation_to_adata(cell_adata, original_adata, labels_key, segmentation_key):
-    """
-    Generate segmentation mask from cell labels and add to cell_adata for boundary visualization.
-    
-    Parameters
-    ----------
-    cell_adata : AnnData
-        The cell-level AnnData object to add segmentation data to.
-    original_adata : AnnData 
-        The original bin-level AnnData object containing spatial coordinates and labels.
-    labels_key : str
-        The key in obs containing cell labels.
-    segmentation_key : str
-        Key name for storing the segmentation mask.
-    """
-    import numpy as np
-    from scipy.spatial import cKDTree
-    
-    # Get library key for accessing spatial data structures
-    library = list(cell_adata.uns['spatial'].keys())[0]
-    
-    # Get spatial dimensions from the original data
-    # We need to reconstruct a segmentation mask from the bin labels and spatial coordinates
-    spatial_coords = original_adata.obsm['spatial']
-    labels = original_adata.obs[labels_key].values
-    
-    # Determine the image dimensions based on spatial coordinates
-    # Add some padding to ensure all cells are captured
-    min_coords = np.floor(spatial_coords.min(axis=0)).astype(int)
-    max_coords = np.ceil(spatial_coords.max(axis=0)).astype(int) + 1
-    
-    # Create segmentation mask
-    height = max_coords[1] - min_coords[1]
-    width = max_coords[0] - min_coords[0]
-    segmentation_mask = np.zeros((height, width), dtype=np.int32)
-    
-    # Map each spatial location to its label
-    # Adjust coordinates to start from (0,0)
-    adjusted_coords = (spatial_coords - min_coords).astype(int)
-    
-    # Fill the segmentation mask
-    for i, (x, y) in enumerate(adjusted_coords):
-        if 0 <= y < height and 0 <= x < width:
-            segmentation_mask[y, x] = labels[i]
-    
-    # Store the segmentation mask in the spatial data structure
-    cell_adata.uns['spatial'][library]['images'][segmentation_key] = segmentation_mask
-    
-    # Add cell_id column to obs for compatibility with spatial plotting functions
-    cell_adata.obs['cell_id'] = cell_adata.obs['object_id']
-    
-    # Store metadata about the segmentation
-    if 'segmentation_metadata' not in cell_adata.uns['spatial'][library]:
-        cell_adata.uns['spatial'][library]['segmentation_metadata'] = {}
-    
-    cell_adata.uns['spatial'][library]['segmentation_metadata'][segmentation_key] = {
-        'original_coords_min': min_coords,
-        'original_coords_max': max_coords,
-        'mask_shape': (height, width),
-        'labels_key': labels_key
-    }
-
-
-def plot_cell_boundaries(cell_adata, 
-                        color=None, 
-                        segmentation_key="segmentation",
-                        seg_cell_id="cell_id",
-                        seg_outline=True,
-                        seg_contourpx=None,
-                        library_id=None,
-                        auto_detect=True,
-                        **kwargs):
-    """
-    Plot cell boundaries using the stored segmentation mask.
-    
-    This function provides a convenient interface to visualize cell boundaries
-    similar to omicverse.pl.spatial() with segmentation support.
-    
-    Parameters
-    ----------
-    cell_adata : AnnData
-        Cell-level AnnData object with segmentation data stored by bin_to_cell().
-    color : str or None
-        Gene or observation to color the cells by. If None, shows segmentation only.
-    segmentation_key : str, optional (default: "segmentation")
-        Key name for the segmentation mask in spatial images.
-    seg_cell_id : str, optional (default: "cell_id") 
-        Column name in cell_adata.obs containing cell IDs for segmentation.
-    seg_outline : bool, optional (default: True)
-        Whether to show cell boundaries as outlines.
-    seg_contourpx : int or None, optional
-        Width of boundary contours in pixels. If specified, boundaries will be eroded.
-    library_id : str or None, optional
-        Library ID to use. If None, uses the first available library.
-    auto_detect : bool, optional (default: True)
-        Whether to automatically detect and fix parameter mismatches.
-    **kwargs
-        Additional arguments passed to plotting function.
-        
-    Returns
-    -------
-    matplotlib axis or None
-        The plotting axis if successful.
-    """
-    try:
-        # Import the spatial plotting function
-        from omicverse.pl._spatial import spatial
-        
-        # Get library_id if not specified
-        if library_id is None:
-            library_id = list(cell_adata.uns['spatial'].keys())[0]
-        
-        # Check if segmentation data exists
-        if (segmentation_key not in cell_adata.uns['spatial'][library_id]['images']):
-            raise ValueError(f"Segmentation key '{segmentation_key}' not found. "
-                           "Make sure to call bin_to_cell() with store_segmentation=True")
-        
-        # Check if cell_id column exists
-        if seg_cell_id not in cell_adata.obs:
-            raise ValueError(f"Cell ID column '{seg_cell_id}' not found in cell_adata.obs")
-        
-        # Build plot parameters with auto-detection
-        plot_params = {
-            'color': color,
-            'seg': True,
-            'seg_key': segmentation_key,
-            'seg_cell_id': seg_cell_id,
-            'seg_outline': seg_outline,
-            'seg_contourpx': seg_contourpx
-        }
-        
-        # Auto-detect library parameters if enabled
-        if auto_detect:
-            # Only specify library_id if there are multiple libraries
-            if len(list(cell_adata.uns['spatial'].keys())) == 1:
-                # Single library case - let spatial function auto-detect
-                pass
-            else:
-                plot_params['library_id'] = library_id
-                
-                # Try to find appropriate library_key
-                potential_keys = ['fov', 'library', 'library_id', 'sample', 'batch']
-                for key in potential_keys:
-                    if (key in cell_adata.obs and 
-                        library_id in cell_adata.obs[key].astype(str).values):
-                        plot_params['library_key'] = key
-                        break
-        else:
-            plot_params['library_id'] = library_id
-        
-        # Add user-specified parameters
-        plot_params.update(kwargs)
-        
-        # Use omicverse spatial plotting with segmentation
-        ax = spatial(cell_adata, **plot_params)
-        return ax
-        
-    except ImportError:
-        print("Warning: omicverse.pl.spatial not available. Using basic matplotlib visualization.")
-        return _plot_boundaries_matplotlib(cell_adata, color, segmentation_key, library_id, **kwargs)
-
-
-def _plot_boundaries_matplotlib(cell_adata, color, segmentation_key, library_id, **kwargs):
-    """
-    Basic matplotlib-based boundary visualization as fallback.
-    """
-    import matplotlib.pyplot as plt
-    from skimage.segmentation import find_boundaries
-    import numpy as np
-    
-    # Get segmentation mask
-    seg_mask = cell_adata.uns['spatial'][library_id]['images'][segmentation_key]
-    
-    # Create figure
-    fig, ax = plt.subplots(figsize=kwargs.get('figsize', (10, 10)))
-    
-    # Find boundaries
-    boundaries = find_boundaries(seg_mask)
-    
-    # Create boundary visualization
-    if color is None:
-        # Just show boundaries
-        ax.imshow(boundaries, cmap='gray')
-        ax.set_title('Cell Boundaries')
-    else:
-        # Show colored cells with boundaries
-        # This is a simplified version - full implementation would need proper color mapping
-        colored_mask = np.zeros_like(seg_mask, dtype=float)
-        if color in cell_adata.obs:
-            for i, cell_id in enumerate(cell_adata.obs['cell_id']):
-                mask = seg_mask == cell_id
-                colored_mask[mask] = cell_adata.obs[color].iloc[i]
-        
-        im = ax.imshow(colored_mask, cmap=kwargs.get('cmap', 'viridis'))
-        
-        # Add boundaries
-        boundary_mask = boundaries[..., np.newaxis] * np.array([1, 1, 1])  # White boundaries
-        ax.imshow(boundary_mask, alpha=0.5)
-        
-        plt.colorbar(im, ax=ax, label=color)
-        ax.set_title(f'Cells colored by {color}')
-    
-    ax.set_xlabel('X coordinate')
-    ax.set_ylabel('Y coordinate')
-    
-    return ax
-
-# Backward-compatible aliases
-stardist = cellseg
-view_stardist_labels = view_cellseg_labels
-

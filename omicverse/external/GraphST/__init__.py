@@ -1,3 +1,7 @@
+
+# --- vendored copy metadata (added by omicverse vendor-sync) -------------
+__vendored_from__ = "pypi:GraphST==1.1.1"
+__version__ = "1.1.1"
 #!/usr/bin/env python
 """
 # Author: Yahui Long

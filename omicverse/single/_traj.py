@@ -329,24 +329,37 @@ class TrajInfer(object):
             add_reference(self.adata, 'SCORPIUS', 'trajectory inference with SCORPIUS')
         elif method == 'tscan':
             # mclust-based pseudotime (Ji & Ji 2016).
-            # Backend: pytscan — `pip install omicverse[trajectory]`
+            # Backend: pytscan 0.1.0 (omicverse[trajectory] extra).
+            # NOTE: pytscan works on numeric arrays (cells x PCs); its
+            # TSCANorder(orderonly=True) returns a list of cell indices
+            # (not an object with `.ordered_names`).
             import pytscan
-            counts, var_names = self._dense_counts()
-            expr = pd.DataFrame(counts.T,
-                                index=var_names,
-                                columns=list(self.adata.obs_names))
             mclust_kwargs = {k: kwargs.pop(k) for k in
-                             ('clusternum', 'reduce', 'modelNames', 'clustermethod')
+                             ('clusternum', 'modelNames', 'clustermethod')
                              if k in kwargs}
-            res = pytscan.exprmclust(expr, **mclust_kwargs)
-            order = pytscan.TSCANorder(res, orderonly=True)
-            n = max(len(order.ordered_names) - 1, 1)
-            cell_to_t = {c: i / n for i, c in enumerate(order.ordered_names)}
-            pt = np.array([cell_to_t.get(c, np.nan) for c in self.adata.obs_names])
-            if np.any(np.isnan(pt)):
-                pt = np.where(np.isnan(pt), np.nanmedian(pt), pt)
+            _rep = None
+            if getattr(self, 'use_rep', None) and self.use_rep in self.adata.obsm:
+                _rep = np.asarray(self.adata.obsm[self.use_rep], dtype=float)
+            if _rep is not None:
+                _n_pcs = min(int(getattr(self, 'n_comps', None) or 50), _rep.shape[1])
+                X_use = _rep[:, :_n_pcs]
+                _reduce = False
+            else:
+                _counts, _ = self._dense_counts()
+                X_use = np.asarray(_counts, dtype=float)  # cells x genes
+                _reduce = True
+            res = pytscan.exprmclust(X_use, reduce=_reduce, **mclust_kwargs)
+            order = pytscan.TSCANorder(res, orderonly=True)  # list of cell indices
+            n_cells = self.adata.n_obs
+            n = max(n_cells - 1, 1)
+            pt = np.zeros(n_cells, dtype=float)
+            for rank_i, cell_i in enumerate(np.asarray(order, dtype=int)):
+                if 0 <= cell_i < n_cells:
+                    pt[cell_i] = rank_i / n
             self.adata.obs['tscan_pseudotime'] = pt
-            self.adata.obs['tscan_cluster'] = pd.Categorical([f'C{c}' for c in res.clusterid])
+            self.adata.obs['tscan_cluster'] = pd.Categorical(
+                [f'C{c}' for c in np.asarray(res['clusterid'])])
+            self.adata.obsm['X_tscan'] = np.asarray(res['pcareduceres'])
             add_reference(self.adata, 'TSCAN', 'trajectory inference with TSCAN')
         elif method == 'destiny':
             # DiffusionMap + DPT pseudotime (Haghverdi 2016 / Angerer 2016).

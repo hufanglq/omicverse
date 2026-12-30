@@ -83,7 +83,7 @@ def construct_landscape(sc_object,thresh_cal_cov = 0.3, scale_axis = 1.0,
     
 
     gmm = GaussianMixture(n_components = K, weights_init=mu_hat, 
-                          means_init = mu,precisions_init=precision, max_iter = 20,reg_covar = 1e-03)
+                          means_init = mu,precisions_init=precision, max_iter = 100,reg_covar = 1e-03)
     gmm.fit(trans_coord)
     land_cell = -gmm.score_samples(trans_coord)
 
