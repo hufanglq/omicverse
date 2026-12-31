@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+*.csv text eol=lf
+*.tsv text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.pl text eol=lf
+*.r text eol=lf
+
